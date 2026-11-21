@@ -331,8 +331,8 @@ Status Block::check_type_and_column() const {
             continue;
         }
 
-        // ColumnNothing is a special column type, it is used to represent a column that
-        // is not materialized, so we don't need to check it.
+        // ColumnNothing holds no values: it is the column of DataTypeNothing, and the padding
+        // of the Block positions a lambda does not read. There is nothing to check.
         if (check_and_get_column<ColumnNothing>(elem.column.get())) {
             continue;
         }

@@ -92,6 +92,10 @@ public:
 
     const VExprContextSPtrs& output_exprs() { return _output_exprs_ctxs; }
 
+    // Computes into `block`, which holds the rows read, the virtual columns that a lambda of the
+    // output exprs captures. To be called before the output exprs run.
+    Status materialize_lambda_captured_virtual_columns(Block* block) const;
+
     int32_t rs_column_uid() const { return _row_store_column_ids; }
 
     const std::unordered_set<int32_t> missing_col_uids() const { return _missing_col_uids; }
@@ -111,6 +115,9 @@ private:
     // prevent from allocte too many tmp blocks
     std::vector<std::unique_ptr<Block>> _block_pool;
     VExprContextSPtrs _output_exprs_ctxs;
+    // Block position and expression of each virtual column that a lambda of the output exprs
+    // captures, in the order to compute them.
+    std::vector<std::pair<int, VExprContextSPtr>> _lambda_captured_virtual_columns;
     int64_t _create_timestamp = 0;
     DataTypeSerDeSPtrs _data_type_serdes;
     std::unordered_map<uint32_t, uint32_t> _col_uid_to_idx;

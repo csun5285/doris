@@ -256,6 +256,20 @@ public:
 
     std::shared_ptr<IndexExecContext> get_index_context() const { return _index_context; }
 
+    // Which virtual columns the Block that this context is evaluated on holds, by Block position.
+    // A VirtualSlotRef reads a column the Block holds, and computes the expression of one it does
+    // not hold in place. Set by the owner of the Block: a SegmentIterator, which computes a
+    // virtual column at most once per batch and updates `materialized` as it does, or a point
+    // query. Without it the Block holds every virtual column.
+    void set_materialized_virtual_columns(std::shared_ptr<const std::vector<bool>> materialized) {
+        _materialized_virtual_columns = std::move(materialized);
+    }
+
+    bool is_virtual_column_materialized(int column_id) const {
+        return _materialized_virtual_columns == nullptr ||
+               (*_materialized_virtual_columns)[column_id];
+    }
+
     LambdaExecutionContext& lambda_execution_context();
 
     /// Creates a FunctionContext, and returns the index that's passed to fn_context() to
@@ -419,6 +433,8 @@ private:
     int _depth_num = 0;
 
     std::shared_ptr<IndexExecContext> _index_context;
+    /// See set_materialized_virtual_columns.
+    std::shared_ptr<const std::vector<bool>> _materialized_virtual_columns;
     size_t _memory_usage = 0;
 
     segment_v2::AnnRangeSearchRuntime _ann_range_search_runtime;

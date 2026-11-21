@@ -39,6 +39,10 @@ public:
                 FunctionContext::FunctionStateScope scope) final;
     void close(VExprContext* context, FunctionContext::FunctionStateScope scope) final;
 
+    // The first child (the IF condition, the first WHEN, the first argument of IFNULL and
+    // COALESCE) is evaluated for every row; each other child only for the rows that reach it.
+    bool evaluates_child_for_every_row(size_t i) const final { return i == 0; }
+
     std::string debug_string() const final;
 
 protected:

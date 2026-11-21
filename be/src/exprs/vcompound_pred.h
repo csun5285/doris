@@ -207,6 +207,9 @@ public:
         return VExpr::is_safe_to_execute_on_selected_rows();
     }
 
+    // AND and OR do not evaluate the right child when the left one decides every row.
+    bool evaluates_child_for_every_row(size_t i) const override { return i == 0; }
+
     ZoneMapFilterResult evaluate_dictionary_filter(
             const DictionaryEvalContext& ctx) const override {
         switch (_op) {

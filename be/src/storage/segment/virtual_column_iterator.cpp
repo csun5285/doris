@@ -23,12 +23,8 @@
 
 #include "common/logging.h"
 #include "core/column/column.h"
-#include "core/column/column_nothing.h"
 
 namespace doris::segment_v2 {
-
-VirtualColumnIterator::VirtualColumnIterator()
-        : _materialized_column_ptr(ColumnNothing::create(0)) {}
 
 // Init implementation
 Status VirtualColumnIterator::init(const ColumnIteratorOptions& opts) {
@@ -93,7 +89,7 @@ void VirtualColumnIterator::prepare_materialization(IColumn::Ptr column,
 }
 
 Status VirtualColumnIterator::seek_to_ordinal(ordinal_t ord_idx) {
-    if (_size == 0 || check_and_get_column<ColumnNothing>(*_materialized_column_ptr)) {
+    if (_size == 0 || !is_materialized()) {
         // _materialized_column is not set. do nothing.
         return Status::OK();
     }
@@ -111,19 +107,13 @@ Status VirtualColumnIterator::seek_to_ordinal(ordinal_t ord_idx) {
 // Next batch implementation
 Status VirtualColumnIterator::next_batch(size_t* n, MutableColumnPtr& dst, bool* has_null) {
     size_t rows_num_to_read = *n;
-    if (rows_num_to_read == 0 || check_and_get_column<ColumnNothing>(*_materialized_column_ptr)) {
+    if (rows_num_to_read == 0 || !is_materialized()) {
         return Status::OK();
     }
 
     if (_row_id_to_idx.find(_current_ordinal) == _row_id_to_idx.end()) {
         return Status::InternalError("Current ordinal {} not found in row_id_to_idx map",
                                      _current_ordinal);
-    }
-
-    // Update dst column
-    if (check_and_get_column<ColumnNothing>(*dst)) {
-        VLOG_DEBUG << fmt::format("Dst is nothing column, create new mutable column");
-        dst = _materialized_column_ptr->clone_empty();
     }
 
     size_t start = _row_id_to_idx[_current_ordinal];
@@ -138,7 +128,7 @@ Status VirtualColumnIterator::next_batch(size_t* n, MutableColumnPtr& dst, bool*
 
 Status VirtualColumnIterator::read_by_rowids(const rowid_t* rowids, const size_t count,
                                              MutableColumnPtr& dst) {
-    if (count == 0 || check_and_get_column<ColumnNothing>(*_materialized_column_ptr)) {
+    if (count == 0 || !is_materialized()) {
         return Status::OK();
     }
 
@@ -152,8 +142,8 @@ Status VirtualColumnIterator::read_by_rowids(const rowid_t* rowids, const size_t
     // Apply filter to materialized column
     doris::IColumn::Ptr res_col = _materialized_column_ptr->filter(_filter, 0);
     // Update dst column
-    if (check_and_get_column<ColumnNothing>(*dst)) {
-        VLOG_DEBUG << fmt::format("Dst is nothing column, create new mutable column");
+    if (dst->empty()) {
+        // Hand the filtered column over instead of copying it.
         dst = res_col->assert_mutable();
     } else {
         dst->insert_range_from(*res_col, 0, res_col->size());

@@ -244,6 +244,10 @@ public:
                });
     }
 
+    // Whether child `i` is evaluated for every row this expression is evaluated for. False for a
+    // child that short-circuit evaluation may skip, or evaluate for only some of those rows.
+    [[nodiscard]] virtual bool evaluates_child_for_every_row(size_t i) const { return true; }
+
     // execute current expr with inverted index to filter block. Given a roaring bitmap of match rows
     virtual Status evaluate_inverted_index(VExprContext* context, uint32_t segment_num_rows) {
         return Status::OK();

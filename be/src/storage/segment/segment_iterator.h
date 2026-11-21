@@ -317,13 +317,20 @@ private:
 
     Status _process_eof(Block* block);
 
-    void _fill_column_nothing();
-
     Status _process_columns(const std::vector<ColumnId>& ordinals, Block* block);
 
-    // Initialize virtual columns in the block, set all virtual columns in the block to ColumnNothing
-    void _init_virtual_columns(Block* block);
-    // Fallback logic for virtual column materialization, materializing all unmaterialized virtual columns through expressions
+    // Decide when each virtual column is computed: just before the first conjunct that reads it
+    // for every row, so that the conjuncts after it and the output reuse the values, or after
+    // filtering.
+    void _plan_virtual_columns();
+    // Plan the virtual columns the Block has to hold before `expr` runs. `every_row`: `expr` is
+    // evaluated for every row of the batch; `in_lambda`: `expr` is inside a lambda body.
+    void _plan_virtual_columns_of(const VExprSPtr& expr, bool every_row, bool in_lambda);
+    // Plan virtual column `cid`, after the virtual columns its own expression needs.
+    void _plan_virtual_column(ColumnId cid);
+    // Compute virtual column `cid` from its expression for the `rows` rows of `block`.
+    Status _materialize_virtual_column(ColumnId cid, Block* block, size_t rows);
+    // Compute, after filtering, the virtual columns that `block` does not hold yet.
     Status _materialization_of_virtual_column(Block* block);
     void _prepare_score_column_materialization();
 
@@ -502,6 +509,28 @@ private:
 
     // cid to virtual column expr
     std::map<ColumnId, VExprContextSPtr> _virtual_column_exprs;
+    // Whether the Block holds the values of a virtual column for the batch being read, by
+    // read-schema ordinal: the index supplied them, or its expression was computed. Shared with
+    // the expression contexts of this iterator, so that a VirtualSlotRef knows whether to read
+    // the Block. The Block's column is empty until then.
+    std::shared_ptr<std::vector<bool>> _virtual_column_materialized;
+    // Example:
+    //   SELECT k, v1, v2, v3 FROM t WHERE v1 > 'a' AND v2 < 5 AND IF(k > 0, v3, 0) = 1;
+    //   v1 = lower(s), v2 = length(v1) and v3 = abs(k) are virtual columns at ordinals 2, 3, 4,
+    //   and IF is evaluated with short-circuit.
+    //   _virtual_column_order = [2, 3, 4]
+    //   _virtual_columns_before_common_expr = [[2], [3], []]
+    // v1 is computed before the first conjunct, and v2, which reads v1 from the Block, before
+    // the second one; both are filtered with the columns the conjuncts read. The third conjunct
+    // reads v3 only for the rows with k > 0: it evaluates abs(k) in place for those rows, and v3
+    // is computed after filtering, for the rows that are left.
+    //
+    // Every virtual column, each after the virtual columns its own expression reads for every
+    // row.
+    std::vector<ColumnId> _virtual_column_order;
+    // By position in _common_expr_ctxs_push_down, the virtual columns computed just before that
+    // conjunct runs. A virtual column appears at most once.
+    std::vector<std::vector<ColumnId>> _virtual_columns_before_common_expr;
 
     IndexQueryContextPtr _index_query_context;
 

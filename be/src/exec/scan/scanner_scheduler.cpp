@@ -275,10 +275,6 @@ void ScannerScheduler::_scanner_scan(std::shared_ptr<ScannerContext> ctx,
                         LOG(WARNING) << "Scan thread read Scanner failed: " << status.to_string();
                         break;
                     }
-                    // Check column type only after block is read successfully.
-                    // Or it may cause a crash when the block is not normal.
-                    _make_sure_virtual_col_is_materialized(scanner, free_block.get());
-
                     // Projection will truncate useless columns, makes block size change.
                     auto free_block_bytes = free_block->allocated_bytes();
                     ctx->reestimated_block_mem_bytes(cast_set<int64_t>(free_block_bytes));
@@ -361,41 +357,6 @@ int ScannerScheduler::default_min_active_file_scan_threads() {
     return config::min_active_file_scan_threads > 0
                    ? config::min_active_file_scan_threads
                    : config::min_active_file_scan_threads = CpuInfo::num_cores() * 8;
-}
-
-void ScannerScheduler::_make_sure_virtual_col_is_materialized(
-        const std::shared_ptr<Scanner>& scanner, Block* free_block) {
-#ifndef NDEBUG
-    // Currently, virtual column can only be used on olap table.
-    std::shared_ptr<OlapScanner> olap_scanner = std::dynamic_pointer_cast<OlapScanner>(scanner);
-    if (olap_scanner == nullptr) {
-        return;
-    }
-
-    if (free_block->rows() == 0) {
-        return;
-    }
-
-    size_t idx = 0;
-    for (const auto& entry : *free_block) {
-        // Virtual column must be materialized on the end of SegmentIterator's next batch method.
-        const auto* column_nothing = check_and_get_column<ColumnNothing>(entry.column.get());
-        if (column_nothing == nullptr) {
-            idx++;
-            continue;
-        }
-
-        std::vector<ColumnId> virtual_column_ids;
-        for (const auto& pair : olap_scanner->_virtual_column_exprs) {
-            virtual_column_ids.push_back(pair.first);
-        }
-
-        std::string error_msg = fmt::format(
-                "Column in idx {} is nothing, block columns {}, virtual_column_ids [{}]", idx,
-                free_block->columns(), fmt::join(virtual_column_ids, ","));
-        throw doris::Exception(ErrorCode::INTERNAL_ERROR, error_msg);
-    }
-#endif
 }
 
 Result<SharedListenableFuture<Void>> ScannerSplitRunner::process_for(std::chrono::nanoseconds) {

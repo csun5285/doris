@@ -30,7 +30,6 @@
 #include "core/block/block.h"
 #include "core/block/column_with_type_and_name.h"
 #include "core/column/column.h"
-#include "core/column/column_nothing.h"
 #include "exprs/vectorized_fn_call.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/vexpr_fwd.h"
@@ -111,61 +110,20 @@ Status VirtualSlotRef::execute_column_impl(VExprContext* context, const Block* b
                 _column_id, block->dump_structure());
     }
 
-    ColumnWithTypeAndName col_type_name = block->get_by_position(_column_id);
-
-    if (!col_type_name.column) {
-        // Maybe we need to create a column in this situation.
-        return Status::InternalError(
-                "VirtualSlotRef column is null, column_id: {}, column_name: {}", _column_id,
-                *_column_name);
+    if (!context->is_virtual_column_materialized(_column_id)) {
+        // The Block does not hold the column yet. A SegmentIterator computes a virtual column
+        // ahead only for an expression that reads it for every row, and this reference is not
+        // one: it is below a short-circuit branch, or the index supplies the values after
+        // filtering. A point query computes one ahead only for a lambda. Compute the expression
+        // for the rows asked for; the result is not kept.
+        return _virtual_column_expr->execute_column(context, block, selector, count, result_column);
     }
 
-    const auto* col_nothing = check_and_get_column<ColumnNothing>(col_type_name.column.get());
-    bool column_from_virtual_column_expr = false;
-    if (this->_virtual_column_expr != nullptr) {
-        if (col_nothing != nullptr) {
-            // Virtual column is not materialized, so we need to materialize it.
-            // Note: After executing 'execute', we cannot use the column from line 120 in subsequent code,
-            // because the vector might be resized during execution, causing previous references to become invalid.
-            ColumnPtr tmp_column;
-            RETURN_IF_ERROR(_virtual_column_expr->execute_column(context, block, selector, count,
-                                                                 tmp_column));
-            result_column = std::move(tmp_column);
-            column_from_virtual_column_expr = true;
-
-            VLOG_DEBUG << fmt::format(
-                    "Materialization of virtual column, slot_id {}, column_id {}, "
-                    "column_name {}, column size {}",
-                    _slot_id, _column_id, *_column_name,
-                    block->get_by_position(_column_id).column->size());
-        }
-
-#ifndef NDEBUG
-        // get_by_position again since vector in block may be resized
-        col_type_name = block->get_by_position(_column_id);
-        DCHECK(col_type_name.type != nullptr);
-        if (!_column_data_type->equals(*col_type_name.type)) {
-            throw doris::Exception(doris::ErrorCode::FATAL_ERROR,
-                                   "Virtual column type not match, column_id: {}, "
-                                   "column_name: {}, column_type: {}, virtual_column_type: {}",
-                                   _column_id, *_column_name, col_type_name.type->get_name(),
-                                   _column_data_type->get_name());
-        }
-#endif
-    } else {
-        // This is a virtual slot ref that not pushed to segment_iterator
-        if (col_nothing == nullptr) {
-            return Status::InternalError("Logical error, virtual column can not be materialized");
-        } else {
-            return Status::OK();
-        }
-    }
-
-    if (!column_from_virtual_column_expr) {
-        // if the column is from virtual column expr, result_column has been filter already
-        result_column = filter_column_with_selector(col_type_name.column, selector, count);
-    }
-
+    const ColumnWithTypeAndName& column = block->get_by_position(_column_id);
+    DCHECK(_column_data_type->equals(*column.type))
+            << "virtual column " << *_column_name << " is " << column.type->get_name()
+            << " in the block, but its slot is " << _column_data_type->get_name();
+    result_column = filter_column_with_selector(column.column, selector, count);
     DCHECK_EQ(result_column->size(), count);
     return Status::OK();
 }

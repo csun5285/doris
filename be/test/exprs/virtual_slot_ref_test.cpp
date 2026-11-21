@@ -23,8 +23,11 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "common/object_pool.h"
+#include "core/block/block.h"
+#include "core/column/column_string.h"
 #include "core/data_type/data_type_string.h"
 #include "exec/scan/scanner.h"
 #include "exprs/vcast_expr.h"
@@ -408,6 +411,120 @@ TEST_F(VirtualSlotRefTest, MemoryEstimate) {
     VirtualSlotRef virtual_ref(node);
 
     EXPECT_EQ(virtual_ref.estimate_memory(1000), 0); // Should return 0 as per implementation
+}
+
+namespace {
+
+// The expression of a virtual column: "computed" for every row it is asked for. Records the
+// number of rows of each evaluation.
+class ComputedExpr : public VExpr {
+public:
+    explicit ComputedExpr(std::vector<size_t>* evaluations) : _evaluations(evaluations) {
+        _data_type = std::make_shared<DataTypeString>();
+    }
+
+    const std::string& expr_name() const override {
+        static const std::string kName = "ComputedExpr";
+        return kName;
+    }
+
+    Status execute_column_impl(VExprContext*, const Block*, const Selector*, size_t count,
+                               ColumnPtr& result_column) const override {
+        _evaluations->push_back(count);
+        auto column = ColumnString::create();
+        for (size_t i = 0; i < count; ++i) {
+            column->insert_data("computed", 8);
+        }
+        result_column = std::move(column);
+        return Status::OK();
+    }
+
+private:
+    std::vector<size_t>* _evaluations;
+};
+
+std::vector<std::string> strings_of(const IColumn& column) {
+    std::vector<std::string> values;
+    for (size_t i = 0; i < column.size(); ++i) {
+        values.push_back(column.get_data_at(i).to_string());
+    }
+    return values;
+}
+
+} // namespace
+
+// A reference to the virtual column at position 0 of a Block, and the context that evaluates it.
+class VirtualSlotRefExecuteTest : public VirtualSlotRefTest {
+protected:
+    void SetUp() override {
+        VirtualSlotRefTest::SetUp();
+        TExprNode node = create_virtual_slot_ref_node(-1);
+        node.__set_is_nullable(false);
+        _slot = VirtualSlotRef::create_shared(node);
+        _slot->set_column_id(0);
+        _slot->set_column_name(&_column_name);
+        _slot->set_column_data_type(std::make_shared<DataTypeString>());
+        _slot->set_virtual_column_expr(std::make_shared<ComputedExpr>(&_evaluations));
+        _context = std::make_shared<VExprContext>(_slot);
+    }
+
+    // A Block whose virtual column holds `values`.
+    static Block make_block(const std::vector<std::string>& values) {
+        auto column = ColumnString::create();
+        for (const auto& value : values) {
+            column->insert_data(value.data(), value.size());
+        }
+        Block block;
+        block.insert({std::move(column), std::make_shared<DataTypeString>(), "virtual_column"});
+        return block;
+    }
+
+    const std::string _column_name = "virtual_column";
+    std::shared_ptr<VirtualSlotRef> _slot;
+    VExprContextSPtr _context;
+    std::vector<size_t> _evaluations;
+};
+
+// Outside a SegmentIterator the Block always holds the column.
+TEST_F(VirtualSlotRefExecuteTest, ReadsTheBlockColumn) {
+    Block block = make_block({"a", "b", "c"});
+
+    ColumnPtr result;
+    ASSERT_TRUE(_slot->execute_column(_context.get(), &block, nullptr, 3, result).ok());
+    EXPECT_EQ(result.get(), block.get_by_position(0).column.get());
+
+    Selector selector;
+    selector.push_back(2);
+    selector.push_back(0);
+    ASSERT_TRUE(_slot->execute_column(_context.get(), &block, &selector, 2, result).ok());
+    EXPECT_EQ(strings_of(*result), (std::vector<std::string> {"c", "a"}));
+    EXPECT_TRUE(_evaluations.empty());
+}
+
+// A SegmentIterator tells which virtual columns its Block holds.
+TEST_F(VirtualSlotRefExecuteTest, ComputesTheExpressionUntilTheBlockHoldsTheColumn) {
+    auto materialized = std::make_shared<std::vector<bool>>(1, false);
+    _context->set_materialized_virtual_columns(materialized);
+    // The column of the Block is still empty.
+    Block block = make_block({});
+
+    ColumnPtr result;
+    ASSERT_TRUE(_slot->execute_column(_context.get(), &block, nullptr, 3, result).ok());
+    EXPECT_EQ(strings_of(*result), (std::vector<std::string> {"computed", "computed", "computed"}));
+    // For the selected rows only, and nothing is kept in the Block.
+    Selector selector;
+    selector.push_back(1);
+    ASSERT_TRUE(_slot->execute_column(_context.get(), &block, &selector, 1, result).ok());
+    EXPECT_EQ(strings_of(*result), (std::vector<std::string> {"computed"}));
+    EXPECT_EQ(_evaluations, (std::vector<size_t> {3, 1}));
+    EXPECT_EQ(block.get_by_position(0).column->size(), 0);
+
+    // Once it is computed into the Block, the reference reads it.
+    block = make_block({"a", "b", "c"});
+    (*materialized)[0] = true;
+    ASSERT_TRUE(_slot->execute_column(_context.get(), &block, nullptr, 3, result).ok());
+    EXPECT_EQ(result.get(), block.get_by_position(0).column.get());
+    EXPECT_EQ(_evaluations, (std::vector<size_t> {3, 1}));
 }
 
 } // namespace doris

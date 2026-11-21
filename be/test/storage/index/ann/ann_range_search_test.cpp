@@ -30,7 +30,6 @@
 
 #include "common/object_pool.h"
 #include "core/column/column.h"
-#include "core/column/column_nothing.h"
 #include "core/column/column_nullable.h"
 #include "core/data_type/primitive_type.h"
 #include "exprs/function/functions_comparison.h"
@@ -189,12 +188,7 @@ TEST_F(VectorSearchTest, TestEvaluateAnnRangeSearch) {
 
     doris::segment_v2::VirtualColumnIterator* virtual_column_iter =
             dynamic_cast<doris::segment_v2::VirtualColumnIterator*>(column_iterators[3].get());
-    IColumn::Ptr column = virtual_column_iter->get_materialized_column();
-    const ColumnFloat32* float_column = check_and_get_column<const ColumnFloat32>(column.get());
-    const ColumnNothing* nothing_column = check_and_get_column<const ColumnNothing>(column.get());
-    ASSERT_EQ(float_column, nullptr);
-    ASSERT_NE(nothing_column, nullptr);
-    EXPECT_EQ(column->size(), 0);
+    EXPECT_FALSE(virtual_column_iter->is_materialized());
 
     const auto& get_row_id_to_idx = virtual_column_iter->get_row_id_to_idx();
     EXPECT_EQ(get_row_id_to_idx.size(), 0);
@@ -287,11 +281,10 @@ TEST_F(VectorSearchTest, TestEvaluateAnnRangeSearch2) {
     doris::segment_v2::VirtualColumnIterator* virtual_column_iter =
             dynamic_cast<doris::segment_v2::VirtualColumnIterator*>(column_iterators[3].get());
 
+    ASSERT_TRUE(virtual_column_iter->is_materialized());
     IColumn::Ptr column = virtual_column_iter->get_materialized_column();
     const ColumnFloat32* nullable_column = check_and_get_column<const ColumnFloat32>(column.get());
-    const ColumnNothing* nothing_column = check_and_get_column<const ColumnNothing>(column.get());
     ASSERT_NE(nullable_column, nullptr);
-    ASSERT_EQ(nothing_column, nullptr);
     EXPECT_EQ(nullable_column->size(), 10);
     EXPECT_EQ(row_bitmap.cardinality(), 10);
 

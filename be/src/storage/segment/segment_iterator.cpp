@@ -48,7 +48,6 @@
 #include "core/block/column_with_type_and_name.h"
 #include "core/column/column.h"
 #include "core/column/column_const.h"
-#include "core/column/column_nothing.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
@@ -378,7 +377,9 @@ SegmentIterator::SegmentIterator(std::shared_ptr<Segment> segment, ReadSchemaSPt
           _column_states(_schema->num_read_columns()),
           _lazy_inited(false),
           _inited(false),
-          _opts(opts) {}
+          _opts(opts),
+          _virtual_column_materialized(
+                  std::make_shared<std::vector<bool>>(_schema->num_read_columns(), false)) {}
 
 Status SegmentIterator::init(const StorageReadOptions& opts) {
     auto status = _init_impl(opts);
@@ -472,6 +473,17 @@ Status SegmentIterator::_init_impl(const StorageReadOptions& opts) {
     _block_size_predictor = _make_block_size_predictor();
 
     _virtual_column_exprs = _opts.virtual_column_exprs;
+    for (const auto& [cid, expr_ctx] : _virtual_column_exprs) {
+        // The Block column of a virtual column has the read-schema type and holds what the
+        // expression returns. FE has planned the two with different nullability before, for a
+        // slot that an outer join made nullable while the expression stayed not nullable.
+        if (!_schema->data_type(cid)->equals(*expr_ctx->root()->data_type())) {
+            return Status::InternalError(
+                    "virtual column {} is read as {}, but its expression returns {}",
+                    _schema->column(cid)->name(), _schema->data_type(cid)->get_name(),
+                    expr_ctx->root()->data_type()->get_name());
+        }
+    }
     _score_runtime = _opts.score_runtime;
     _ann_topn_runtime = _opts.ann_topn_runtime;
 
@@ -579,6 +591,67 @@ void SegmentIterator::_mark_common_expr_column(ColumnId ordinal, bool runtime_ge
     _column_states[ordinal].has_common_expr = true;
     _column_states[ordinal].has_runtime_common_expr |= runtime_generated;
     _is_need_expr_eval = true;
+}
+
+void SegmentIterator::_plan_virtual_columns() {
+    for (const auto& expr_ctx : _common_expr_ctxs_push_down) {
+        const size_t planned = _virtual_column_order.size();
+        _plan_virtual_columns_of(expr_ctx->root(), true, false);
+        _virtual_columns_before_common_expr.emplace_back(_virtual_column_order.begin() + planned,
+                                                         _virtual_column_order.end());
+    }
+    // The rest are computed after filtering.
+    for (const auto& entry : _virtual_column_exprs) {
+        _plan_virtual_column(entry.first);
+    }
+}
+
+void SegmentIterator::_plan_virtual_columns_of(const VExprSPtr& expr, bool every_row,
+                                               bool in_lambda) {
+    if (expr->is_virtual_slot_ref()) {
+        const auto cid =
+                cast_set<ColumnId>(assert_cast<const VirtualSlotRef*>(expr.get())->column_id());
+        // Read like a stored column (the score), so the Block holds it before any conjunct runs.
+        if (_column_states[cid].has_common_expr) {
+            return;
+        }
+        // A lambda evaluates its body on a Block of its own, into which it copies the columns the
+        // body reads. For array_map(x -> x + v, arr) with v = abs(k), that Block holds v but not
+        // k: abs(k) cannot be evaluated in place there, it would read a padding column of
+        // another type. So a virtual column that a lambda captures is always computed ahead.
+        if (!in_lambda) {
+            // Below a short-circuit branch, the reference evaluates the expression in place for
+            // the rows that reach it.
+            if (!every_row) {
+                return;
+            }
+            // An ANN range search, which ran before this plan is made, supplied the values. They
+            // are read after filtering like those of a stored column; a conjunct that reads the
+            // column before that evaluates the expression in place.
+            if (assert_cast<const VirtualColumnIterator*>(_column_iterators[cid].get())
+                        ->is_materialized()) {
+                return;
+            }
+        }
+        _plan_virtual_column(cid);
+        return;
+    }
+    in_lambda |= expr->node_type() == TExprNodeType::LAMBDA_FUNCTION_EXPR;
+    const auto& children = expr->children();
+    for (size_t i = 0; i < children.size(); ++i) {
+        _plan_virtual_columns_of(children[i], every_row && expr->evaluates_child_for_every_row(i),
+                                 in_lambda);
+    }
+}
+
+void SegmentIterator::_plan_virtual_column(ColumnId cid) {
+    if (std::ranges::find(_virtual_column_order, cid) != _virtual_column_order.end()) {
+        return;
+    }
+    auto it = _virtual_column_exprs.find(cid);
+    DORIS_CHECK(it != _virtual_column_exprs.end());
+    _plan_virtual_columns_of(it->second->root(), true, false);
+    _virtual_column_order.push_back(cid);
 }
 
 void SegmentIterator::_initialize_predicate_results() {
@@ -2500,6 +2573,7 @@ Status SegmentIterator::_vec_init_lazy_materialization() {
             }
         }
     }
+    _plan_virtual_columns();
 
     // Step 3: assign every Block column to its earliest materialization role.
     for (uint32_t cid = 0; cid < _schema->num_block_columns(); ++cid) {
@@ -2640,6 +2714,12 @@ Status SegmentIterator::_init_current_block(Block* block,
             // TODO reuse
             current_columns[i] = file_column_type->create_column();
             current_columns[i]->reserve(nrows_read_limit);
+        } else if (_virtual_column_exprs.contains(i)) {
+            // The values of a virtual column arrive as a new column, from its expression or
+            // from the index, so the memory a reused Block keeps for the previous batch is of no
+            // use. Release it before that column is built, not after.
+            block->replace_by_position(i, expected_type->create_column());
+            current_columns[i] = std::move(*block->get_by_position(i).column).mutate();
         } else {
             current_columns[i] = std::move(*block->get_by_position(i).column).mutate();
             current_columns[i]->reserve(nrows_read_limit);
@@ -2647,9 +2727,8 @@ Status SegmentIterator::_init_current_block(Block* block,
     }
 
     for (const auto& entry : _virtual_column_exprs) {
-        auto cid = entry.first;
-        current_columns[cid] = ColumnNothing::create(0);
-        current_columns[cid]->reserve(nrows_read_limit);
+        // The Block holds no virtual column of this batch yet.
+        (*_virtual_column_materialized)[entry.first] = false;
     }
 
     return Status::OK();
@@ -2661,24 +2740,22 @@ Status SegmentIterator::_output_columns_to_block(Block* block) {
     RETURN_IF_ERROR(_convert_to_expected_type(_output_ordinals));
     for (auto cid : _output_ordinals) {
         DCHECK_LT(cid, _schema->num_block_columns());
-        bool column_in_block_is_nothing =
-                check_and_get_column<const ColumnNothing>(block->get_by_position(cid).column.get());
-        bool column_is_normal = !_virtual_column_exprs.contains(cid);
-        bool current_column_is_nothing =
-                check_and_get_column<const ColumnNothing>(_current_columns[cid].get());
-        VLOG_DEBUG << fmt::format(
-                "Cid {}, column_in_block_is_nothing {}, column_is_normal {}, "
-                "current_column_is_nothing {}",
-                cid, column_in_block_is_nothing, column_is_normal, current_column_is_nothing);
-
-        if (column_in_block_is_nothing || column_is_normal) {
-            block->replace_by_position(cid, std::move(_current_columns[cid]));
-            VLOG_DEBUG << fmt::format("Output non-predicate column, cid: {}, col_name: {}, rows {}",
-                                      cid, _schema->column(cid)->name(),
-                                      block->get_by_position(cid).column->size());
+        if (_virtual_column_exprs.contains(cid)) {
+            // Computed before a conjunct that reads it: the Block holds it, filtered.
+            if ((*_virtual_column_materialized)[cid]) {
+                continue;
+            }
+            // If the index supplied the values, they were read from the iterator like those of a
+            // stored column. If not, the column is still empty and its expression is computed
+            // next, in _materialization_of_virtual_column.
+            (*_virtual_column_materialized)[cid] =
+                    assert_cast<const VirtualColumnIterator*>(_column_iterators[cid].get())
+                            ->is_materialized();
         }
-        // Means virtual column in block has been materialized(maybe by common expr).
-        // so do nothing here.
+        block->replace_by_position(cid, std::move(_current_columns[cid]));
+        VLOG_DEBUG << fmt::format("Output non-predicate column, cid: {}, col_name: {}, rows {}",
+                                  cid, _schema->column(cid)->name(),
+                                  block->get_by_position(cid).column->size());
     }
     return Status::OK();
 }
@@ -3057,8 +3134,6 @@ Status SegmentIterator::_read_lazy_pruned_columns(Block* block) {
 }
 
 Status SegmentIterator::next_batch(Block* block) {
-    // Replace virtual columns with ColumnNothing at the begining of each next_batch call.
-    _init_virtual_columns(block);
     auto status = [&]() {
         RETURN_IF_CATCH_EXCEPTION({
             // Adaptive batch size: predict how many rows this batch should read.
@@ -3086,14 +3161,6 @@ Status SegmentIterator::next_batch(Block* block) {
             auto res = _next_batch_internal(block);
 
             if (res.is<END_OF_FILE>()) {
-                // Since we have a type check at the caller.
-                // So a replacement of nothing column with real column is needed.
-                for (const auto& [cid, expr_ctx] : _virtual_column_exprs) {
-                    DCHECK_LT(cid, _schema->num_block_columns());
-                    auto type = expr_ctx->root()->data_type();
-                    block->replace_by_position(cid, type->create_column());
-                }
-
                 if (_opts.condition_cache_digest && !_find_condition_cache &&
                     !(_opts.read_limit > 0 && _rows_returned >= _opts.read_limit)) {
                     auto* condition_cache = ConditionCache::instance();
@@ -3290,11 +3357,8 @@ Status SegmentIterator::_next_batch_internal(Block* block) {
                     RETURN_IF_ERROR(
                             _process_common_expr(_sel_rowid_idx.data(), _selected_size, block));
                 }
-            } else {
-                _fill_column_nothing();
-                if (_is_need_expr_eval) {
-                    RETURN_IF_ERROR(_process_columns(_common_expr_ordinals, block));
-                }
+            } else if (_is_need_expr_eval) {
+                RETURN_IF_ERROR(_process_columns(_common_expr_ordinals, block));
             }
         } else if (_is_need_expr_eval) {
             RETURN_IF_ERROR(_process_columns(_common_expr_ordinals, block));
@@ -3355,20 +3419,13 @@ Status SegmentIterator::_process_columns(const std::vector<ColumnId>& ordinals, 
     for (auto cid : ordinals) {
         DCHECK_LT(cid, _schema->num_block_columns());
         block->replace_by_position(cid, std::move(_current_columns[cid]));
+        // A virtual column among the columns read for the conjuncts is one that is read from
+        // its iterator like a stored column (the score).
+        if (_virtual_column_exprs.contains(cid)) {
+            (*_virtual_column_materialized)[cid] = true;
+        }
     }
     return Status::OK();
-}
-
-void SegmentIterator::_fill_column_nothing() {
-    // If column predicates filter out all rows, each virtual column in
-    // _current_columns remains a ColumnNothing because its iterator is not read.
-    // _init_current_block initializes virtual columns as ColumnNothing. When
-    // select_size == 0, VirtualColumnIterator is not called, so they stay so.
-    for (const auto& [cid, expr_ctx] : _virtual_column_exprs) {
-        [[maybe_unused]] const auto* nothing_col =
-                assert_cast<const ColumnNothing*>(_current_columns[cid].get());
-        _current_columns[cid] = expr_ctx->root()->data_type()->create_column();
-    }
 }
 
 Status SegmentIterator::_check_output_block(Block* block) {
@@ -3382,18 +3439,6 @@ Status SegmentIterator::_check_output_block(Block* block) {
                     "virtual_columns {}",
                     idx, block->columns(), _schema->num_block_columns(),
                     _virtual_column_exprs.size());
-        } else if (check_and_get_column<ColumnNothing>(entry.column.get())) {
-            if (rows > 0) {
-                std::vector<ColumnId> virtual_column_ordinals;
-                for (const auto& pair : _virtual_column_exprs) {
-                    virtual_column_ordinals.push_back(pair.first);
-                }
-                return Status::InternalError(
-                        "Column in idx {} is nothing, block columns {}, normal_columns {}, "
-                        "virtual_column_ordinals [{}]",
-                        idx, block->columns(), _schema->num_block_columns(),
-                        fmt::join(virtual_column_ordinals, ","));
-            }
         } else if (entry.column->size() != rows) {
             return Status::InternalError(
                     "Unmatched size {}, expected {}, column: {}, type: {}, idx_in_block: {}, "
@@ -3441,6 +3486,8 @@ Status SegmentIterator::_execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& 
                                              Block* block) {
     SCOPED_RAW_TIMER(&_opts.stats->expr_filter_ns);
     DCHECK(!_common_expr_ctxs_push_down.empty());
+    // The conjuncts do not change after the virtual columns are planned for them.
+    DORIS_CHECK_EQ(_virtual_columns_before_common_expr.size(), _common_expr_ctxs_push_down.size());
     _output_index_result_column(_common_expr_ctxs_push_down, sel_rowid_idx, selected_size);
 
     uint16_t original_size = selected_size;
@@ -3451,16 +3498,27 @@ Status SegmentIterator::_execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& 
     IColumn::Filter filter(selected_size, 1);
     bool can_filter_all = false;
     auto* __restrict filter_data = filter.data();
-    for (const auto& expr_ctx : _common_expr_ctxs_push_down) {
-        RETURN_IF_ERROR(expr_ctx->execute_filter(block, filter_data, selected_size, false,
-                                                 &can_filter_all));
+    // The virtual columns computed for the conjuncts hold a value for every selected row, like
+    // the columns read for them, and are filtered with those below.
+    std::vector<ColumnId> computed_virtual_columns;
+    for (size_t i = 0; i < _common_expr_ctxs_push_down.size(); ++i) {
+        // Not computed when an earlier conjunct has filtered out every row. The index results
+        // their expressions use were converted above: all the expression contexts of this
+        // iterator share one IndexExecContext.
+        for (ColumnId cid : _virtual_columns_before_common_expr[i]) {
+            RETURN_IF_ERROR(_materialize_virtual_column(cid, block, selected_size));
+            computed_virtual_columns.push_back(cid);
+        }
+        RETURN_IF_ERROR(_common_expr_ctxs_push_down[i]->execute_filter(
+                block, filter_data, selected_size, false, &can_filter_all));
         if (can_filter_all) {
             break;
         }
     }
 
     std::vector<uint32_t> materialized_block_ordinals;
-    materialized_block_ordinals.reserve(_predicate_ordinals.size() + _common_expr_ordinals.size());
+    materialized_block_ordinals.reserve(_predicate_ordinals.size() + _common_expr_ordinals.size() +
+                                        computed_virtual_columns.size());
     for (auto ordinal : _predicate_ordinals) {
         if (ordinal < _schema->num_block_columns()) {
             materialized_block_ordinals.push_back(ordinal);
@@ -3468,6 +3526,9 @@ Status SegmentIterator::_execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& 
     }
     materialized_block_ordinals.insert(materialized_block_ordinals.end(),
                                        _common_expr_ordinals.begin(), _common_expr_ordinals.end());
+    materialized_block_ordinals.insert(materialized_block_ordinals.end(),
+                                       computed_virtual_columns.begin(),
+                                       computed_virtual_columns.end());
     RETURN_IF_CATCH_EXCEPTION(
             Block::filter_block_internal(block, materialized_block_ordinals, filter));
 
@@ -3624,6 +3685,7 @@ Status SegmentIterator::_construct_compound_expr_context() {
         // _ann_range_search_runtime will do deep copy.
         RETURN_IF_ERROR(expr_ctx->clone(_opts.runtime_state, context));
         context->set_index_context(inverted_index_context);
+        context->set_materialized_virtual_columns(_virtual_column_materialized);
         _common_expr_ctxs_push_down.emplace_back(context);
     }
     // Clone virtual column exprs before setting IndexExecContext, because
@@ -3634,6 +3696,7 @@ Status SegmentIterator::_construct_compound_expr_context() {
         VExprContextSPtr context;
         RETURN_IF_ERROR(expr_ctx->clone(_opts.runtime_state, context));
         context->set_index_context(inverted_index_context);
+        context->set_materialized_virtual_columns(_virtual_column_materialized);
         expr_ctx = context;
     }
     return Status::OK();
@@ -3883,52 +3946,34 @@ bool SegmentIterator::_can_opt_limit_reads() {
     return all_true;
 }
 
-// Before get next batch. make sure all virtual columns in block has type ColumnNothing.
-void SegmentIterator::_init_virtual_columns(Block* block) {
-    for (const auto& [cid, expr_ctx] : _virtual_column_exprs) {
-        DCHECK_LT(cid, _schema->num_block_columns());
-        auto& col_with_type_and_name = block->get_by_position(cid);
-        col_with_type_and_name.column = ColumnNothing::create(0);
-        col_with_type_and_name.type = expr_ctx->root()->data_type();
-    }
+Status SegmentIterator::_materialize_virtual_column(ColumnId cid, Block* block, size_t rows) {
+    DCHECK_LT(cid, _schema->num_block_columns());
+    DCHECK(!(*_virtual_column_materialized)[cid]);
+    VLOG_DEBUG << fmt::format("Virtual column is doing materialization, cid {}, rows {}", cid,
+                              rows);
+    const auto& expr_ctx = _virtual_column_exprs.at(cid);
+    ColumnPtr result_column;
+    // The first Block column may be a virtual column that is still empty, so evaluate the
+    // expression over the selected row count instead of Block::rows().
+    RETURN_IF_ERROR(
+            expr_ctx->root()->execute_column(expr_ctx.get(), block, nullptr, rows, result_column));
+
+    // The materialized value is kept in the block and later consumed as the slot's concrete
+    // column type, so do not let a ColumnConst cross this boundary.
+    block->replace_by_position(cid, result_column->convert_to_full_column_if_const());
+    (*_virtual_column_materialized)[cid] = true;
+    return Status::OK();
 }
 
 Status SegmentIterator::_materialization_of_virtual_column(Block* block) {
-    // Some expr can not process empty block, such as function `element_at`.
-    // So materialize virtual column in advance to avoid errors.
+    // Some expr can not process empty block, such as function `element_at`. The virtual columns
+    // of an empty batch are empty columns of their types already.
     if (_selected_size == 0) {
-        for (const auto& [cid, expr_ctx] : _virtual_column_exprs) {
-            DCHECK_LT(cid, _schema->num_block_columns());
-            auto& col_with_type_and_name = block->get_by_position(cid);
-            col_with_type_and_name.column = expr_ctx->root()->data_type()->create_column();
-            col_with_type_and_name.type = expr_ctx->root()->data_type();
-        }
         return Status::OK();
     }
-    if (_virtual_column_exprs.empty()) {
-        return Status::OK();
-    }
-
-    for (const auto& cid_and_expr : _virtual_column_exprs) {
-        auto cid = cid_and_expr.first;
-        DCHECK_LT(cid, _schema->num_block_columns());
-        auto column_expr = cid_and_expr.second;
-        auto materialized_pos = cid;
-        auto& column = block->get_by_position(materialized_pos).column;
-        if (check_and_get_column<const ColumnNothing>(column.get())) {
-            VLOG_DEBUG << fmt::format("Virtual column is doing materialization, cid {}, col idx {}",
-                                      cid, materialized_pos);
-            ColumnPtr result_column;
-            // The first block column may still be ColumnNothing(0) for a virtual column, while
-            // predicates have already reduced _selected_size. Evaluate the expression over the
-            // selected row count instead of Block::rows().
-            RETURN_IF_ERROR(column_expr->root()->execute_column(column_expr.get(), block, nullptr,
-                                                                _selected_size, result_column));
-
-            // The materialized value is cached in the block and later consumed as the slot's
-            // concrete column type, so do not let a ColumnConst cross this boundary.
-            result_column = result_column->convert_to_full_column_if_const();
-            block->replace_by_position(materialized_pos, std::move(result_column));
+    for (ColumnId cid : _virtual_column_order) {
+        if (!(*_virtual_column_materialized)[cid]) {
+            RETURN_IF_ERROR(_materialize_virtual_column(cid, block, _selected_size));
         }
     }
     return Status::OK();

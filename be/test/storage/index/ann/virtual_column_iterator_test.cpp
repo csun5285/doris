@@ -21,7 +21,6 @@
 
 #include "common/status.h"
 #include "core/column/column.h"
-#include "core/column/column_nothing.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
 #include "core/types.h"
@@ -31,16 +30,17 @@ using namespace doris::segment_v2;
 namespace doris {
 class VirtualColumnIteratorTest : public testing::Test {};
 
-// Test the default constructor with ColumnNothing
+// An iterator that was given no values reads nothing.
 TEST_F(VirtualColumnIteratorTest, TestDefaultConstructor) {
     VirtualColumnIterator iterator;
+    EXPECT_FALSE(iterator.is_materialized());
     MutableColumnPtr dst = ColumnString::create();
 
     // Create some rowids
     rowid_t rowids[] = {0, 1, 2, 3, 4};
     size_t count = sizeof(rowids) / sizeof(rowids[0]);
 
-    // Since default is ColumnNothing, this should return OK immediately with no changes to dst
+    // This should return OK immediately with no changes to dst
     Status status = iterator.read_by_rowids(rowids, count, dst);
     ASSERT_TRUE(status.ok());
     ASSERT_EQ(dst->size(), 0);
@@ -391,7 +391,8 @@ TEST_F(VirtualColumnIteratorTest, TestPrepare1) {
     ASSERT_EQ(int_col_m->get_data()[4], 10);
 }
 
-TEST_F(VirtualColumnIteratorTest, TestColumnNothing) {
+// An empty dst takes the filtered column instead of a copy of it.
+TEST_F(VirtualColumnIteratorTest, ReadByRowidsIntoEmptyDst) {
     VirtualColumnIterator iterator;
 
     // Create a materialized int32_t column with values [10, 20, 30, 40, 50]
@@ -409,24 +410,37 @@ TEST_F(VirtualColumnIteratorTest, TestColumnNothing) {
     labels->push_back(55);
     // Set the materialized column
     iterator.prepare_materialization(std::move(int_column), labels);
+    EXPECT_TRUE(iterator.is_materialized());
 
     // Create destination column
-    MutableColumnPtr dst = ColumnNothing::create(0);
+    MutableColumnPtr dst = ColumnVector<TYPE_INT>::create();
+    const IColumn* empty_dst = dst.get();
 
-    // Read by rowids, should return empty result
     rowid_t rowids[] = {11, 22, 33};
     size_t count = sizeof(rowids) / sizeof(rowids[0]);
     Status status = iterator.read_by_rowids(rowids, count, dst);
     ASSERT_TRUE(status.ok());
-    auto tmp_nothing = check_and_get_column<ColumnNothing>(*dst);
-    ASSERT_TRUE(tmp_nothing == nullptr);
+    EXPECT_NE(dst.get(), empty_dst);
     auto tmp_col_i32 =
             check_and_get_column<ColumnVector<TYPE_INT>>(*iterator.get_materialized_column());
     ASSERT_TRUE(tmp_col_i32 != nullptr);
-    ASSERT_EQ(dst->size(), 3);
     ASSERT_EQ(tmp_col_i32->get_data()[0], 20);
     ASSERT_EQ(tmp_col_i32->get_data()[1], 40);
     ASSERT_EQ(tmp_col_i32->get_data()[2], 30);
+    ASSERT_EQ(dst->size(), 3);
+    EXPECT_EQ(dst->get_int(0), 20);
+    EXPECT_EQ(dst->get_int(1), 40);
+    EXPECT_EQ(dst->get_int(2), 30);
+
+    // A dst that holds rows gets the filtered rows appended.
+    const IColumn* filled_dst = dst.get();
+    rowid_t more_rowids[] = {55, 100};
+    status = iterator.read_by_rowids(more_rowids, 2, dst);
+    ASSERT_TRUE(status.ok());
+    EXPECT_EQ(dst.get(), filled_dst);
+    ASSERT_EQ(dst->size(), 5);
+    EXPECT_EQ(dst->get_int(3), 50);
+    EXPECT_EQ(dst->get_int(4), 10);
 }
 
 // Test the combination of seek_to_ordinal + next_batch behavior
@@ -597,8 +611,8 @@ TEST_F(VirtualColumnIteratorTest, MixedOperationsCombination) {
     }
 }
 
-// Test dst column is ColumnNothing in different scenarios
-TEST_F(VirtualColumnIteratorTest, DstColumnNothingHandling) {
+// Test an empty dst column of the virtual column's type in different scenarios
+TEST_F(VirtualColumnIteratorTest, EmptyDstColumnHandling) {
     VirtualColumnIterator iterator;
 
     // Create test data with consecutive row IDs for next_batch compatibility
@@ -619,9 +633,9 @@ TEST_F(VirtualColumnIteratorTest, DstColumnNothingHandling) {
 
     // Row IDs are consecutive: [0, 1, 2] -> [100, 200, 300]
 
-    // Test 1: next_batch with ColumnNothing dst
+    // Test 1: next_batch with an empty dst
     {
-        MutableColumnPtr dst = ColumnNothing::create(0);
+        MutableColumnPtr dst = ColumnVector<TYPE_INT>::create();
         Status st = iterator.seek_to_ordinal(0);
         ASSERT_TRUE(st.ok());
 
@@ -630,39 +644,34 @@ TEST_F(VirtualColumnIteratorTest, DstColumnNothingHandling) {
         st = iterator.next_batch(&rows_to_read, dst, &has_null);
         ASSERT_TRUE(st.ok());
 
-        // dst should be replaced with materialized column data
-        auto nothing_check = check_and_get_column<ColumnNothing>(*dst);
-        EXPECT_EQ(nothing_check, nullptr); // Should not be ColumnNothing anymore
+        // dst should hold the materialized column data
         ASSERT_EQ(dst->size(), 2);
         EXPECT_EQ(dst->get_int(0), 100); // ordinal 0 -> value 100
         EXPECT_EQ(dst->get_int(1), 200); // ordinal 1 -> value 200
     }
 
-    // Test 2: read_by_rowids with ColumnNothing dst
+    // Test 2: read_by_rowids with an empty dst
     {
-        MutableColumnPtr dst = ColumnNothing::create(0);
+        MutableColumnPtr dst = ColumnVector<TYPE_INT>::create();
         rowid_t rowids[] = {1, 2};
         Status status = iterator.read_by_rowids(rowids, 2, dst);
         ASSERT_TRUE(status.ok());
 
-        // dst should be replaced with filtered results
-        auto nothing_check = check_and_get_column<ColumnNothing>(*dst);
-        EXPECT_EQ(nothing_check, nullptr); // Should not be ColumnNothing anymore
+        // dst should hold the filtered results
         ASSERT_EQ(dst->size(), 2);
         EXPECT_EQ(dst->get_int(0), 200); // row_id 1 -> value 200
         EXPECT_EQ(dst->get_int(1), 300); // row_id 2 -> value 300
     }
 
-    // Test 3: Empty read_by_rowids with ColumnNothing dst (should remain ColumnNothing)
+    // Test 3: Empty read_by_rowids leaves dst as it is
     {
-        MutableColumnPtr dst = ColumnNothing::create(0);
+        MutableColumnPtr dst = ColumnVector<TYPE_INT>::create();
+        const IColumn* empty_dst = dst.get();
         rowid_t rowids[1]; // Empty array
         Status status = iterator.read_by_rowids(rowids, 0, dst);
         ASSERT_TRUE(status.ok());
 
-        // dst should remain ColumnNothing for empty results
-        auto nothing_check = check_and_get_column<ColumnNothing>(*dst);
-        EXPECT_NE(nothing_check, nullptr); // Should still be ColumnNothing
+        EXPECT_EQ(dst.get(), empty_dst);
         ASSERT_EQ(dst->size(), 0);
     }
 }

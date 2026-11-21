@@ -32,11 +32,15 @@ namespace doris::segment_v2 {
 
 class VirtualColumnIterator : public ColumnIterator {
 public:
-    VirtualColumnIterator();
+    VirtualColumnIterator() = default;
     ~VirtualColumnIterator() override = default;
 
     MOCK_FUNCTION void prepare_materialization(IColumn::Ptr column,
                                                std::shared_ptr<std::vector<uint64_t>> labels);
+
+    // Whether prepare_materialization() gave this iterator the values of the column. Without them
+    // it reads nothing, and the column is computed from its expression.
+    bool is_materialized() const { return _materialized_column_ptr.get() != nullptr; }
 
     Status init(const ColumnIteratorOptions& opts) override;
 

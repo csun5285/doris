@@ -255,8 +255,7 @@ public:
             names[column_id] = block->get_by_position(column_id).name;
             data_types[column_id] = block->get_by_position(column_id).type;
             const auto& input_column = block->get_by_position(column_id).column;
-            has_row_dependent_captures |= !is_column_const(*input_column) &&
-                                          !check_and_get_column<ColumnNothing>(input_column.get());
+            has_row_dependent_captures |= !is_column_const(*input_column);
         }
         for (int i = 0; i < lambda_argument_base; ++i) {
             if (!materialized_input_columns[i]) {
@@ -344,8 +343,6 @@ public:
                 const auto& source_column = block->get_by_position(i).column;
                 if (is_column_const(*source_column)) {
                     captured_columns[i] = source_column->clone_resized(nested_array_column_rows);
-                } else if (check_and_get_column<ColumnNothing>(source_column.get())) {
-                    captured_columns[i] = ColumnNothing::create(nested_array_column_rows);
                 } else {
                     if (captured_source_row_indices.empty()) {
                         captured_source_row_indices.reserve(nested_array_column_rows);
@@ -534,8 +531,7 @@ private:
                     estimated_lambda_bytes_per_row, sizeof(IColumn::ColumnIndex));
             for (int column_id : required_input_column_ids) {
                 const auto& input_column = block->get_by_position(column_id).column;
-                if (!is_column_const(*input_column) &&
-                    !check_and_get_column<ColumnNothing>(input_column.get())) {
+                if (!is_column_const(*input_column)) {
                     estimated_lambda_bytes_per_row = add_bytes_with_saturation(
                             estimated_lambda_bytes_per_row, input_column->get_max_row_byte_size());
                 }
@@ -663,15 +659,6 @@ private:
             const auto& src_column = block->get_by_position(i).column;
             if (is_column_const(*src_column)) {
                 columns[i]->resize(lambda_batch_rows);
-            } else if (check_and_get_column<ColumnNothing>(src_column.get())) {
-                // A ColumnNothing in the outer block is a placeholder for an unmaterialized
-                // virtual column. Keep it as a placeholder in the lambda block as well, so
-                // VirtualSlotRef can still materialize it lazily if the lambda body reads it.
-                if (!check_and_get_column<ColumnNothing>(columns[i].get())) {
-                    columns[i] = ColumnNothing::create(lambda_batch_rows);
-                } else {
-                    columns[i]->resize(lambda_batch_rows);
-                }
             } else {
                 DCHECK_EQ(captured_source_row_indices.size(), lambda_batch_rows);
                 columns[i]->insert_indices_from(

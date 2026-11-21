@@ -42,6 +42,7 @@
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/vexpr_fwd.h"
+#include "exprs/virtual_slot_ref.h"
 #include "exprs/vslot_ref.h"
 #include "io/cache/remote_scan_cache_write_limiter.h"
 #include "io/fs/read_ahead_metrics.h"
@@ -134,6 +135,33 @@ static void extract_slot_ref(const VExprSPtr& expr, TupleDescriptor* tuple_desc,
         int column_id = static_cast<const VSlotRef*>(expr.get())->column_id();
         auto* slot_desc = tuple_desc->slots()[column_id];
         slots.push_back(slot_desc);
+    } else if (node_type == TExprNodeType::VIRTUAL_SLOT_REF) {
+        // A virtual column is not stored: it is computed from the columns its expression reads,
+        // so they are read as well. Otherwise v, which only the virtual column abs(v - 500)
+        // reads, is not fetched when the row store holds some of the columns, and the expression
+        // is computed from the default value of v.
+        extract_slot_ref(assert_cast<const VirtualSlotRef*>(expr.get())->get_virtual_column_expr(),
+                         tuple_desc, slots);
+    }
+}
+
+// Appends to `positions` the virtual columns that a lambda inside `expr` captures, each after the
+// ones captured inside its own expression. A lambda evaluates its body on a block of its own,
+// into which it copies the columns the body reads: for array_map(x -> x + v, arr) with
+// v = abs(k), that block holds v but not k, so abs(k) cannot be evaluated in place there.
+static void extract_lambda_captured_virtual_slots(const VExprSPtr& expr, bool in_lambda,
+                                                  std::vector<int>& positions) {
+    if (expr->node_type() == TExprNodeType::VIRTUAL_SLOT_REF) {
+        const auto* slot = assert_cast<const VirtualSlotRef*>(expr.get());
+        extract_lambda_captured_virtual_slots(slot->get_virtual_column_expr(), false, positions);
+        if (in_lambda && std::ranges::find(positions, slot->column_id()) == positions.end()) {
+            positions.push_back(slot->column_id());
+        }
+        return;
+    }
+    in_lambda |= expr->node_type() == TExprNodeType::LAMBDA_FUNCTION_EXPR;
+    for (const auto& child : expr->children()) {
+        extract_lambda_captured_virtual_slots(child, in_lambda, positions);
     }
 }
 
@@ -167,6 +195,40 @@ Status Reusable::init(const TDescriptorTable& t_desc_tbl, const std::vector<TExp
     // Prepare the exprs to run.
     RETURN_IF_ERROR(VExpr::prepare(_output_exprs_ctxs, _runtime_state.get(), row_desc));
     RETURN_IF_ERROR(VExpr::open(_output_exprs_ctxs, _runtime_state.get()));
+
+    // The block of a point query is read from the row store, or from the column store by row id,
+    // without a SegmentIterator, so it holds no virtual column and a VirtualSlotRef computes the
+    // expression in place. Only the virtual columns a lambda captures are computed into the block,
+    // before the output exprs run. Each expression is told which ones are in the block by then.
+    std::vector<int> captured_positions;
+    for (const auto& expr : _output_exprs_ctxs) {
+        extract_lambda_captured_virtual_slots(expr->root(), false, captured_positions);
+    }
+    std::vector<bool> materialized(tuple_desc()->slots().size(), false);
+    for (int position : captured_positions) {
+        const auto* slot = tuple_desc()->slots()[position];
+        VExprContextSPtr expr_ctx;
+        RETURN_IF_ERROR(VExpr::create_expr_tree(*slot->get_virtual_column_expr(), expr_ctx));
+        RETURN_IF_ERROR(expr_ctx->prepare(_runtime_state.get(), row_desc));
+        RETURN_IF_ERROR(expr_ctx->open(_runtime_state.get()));
+        // The block column has the slot type and holds what the expression returns. FE has planned
+        // the two with different nullability before.
+        if (!slot->type()->equals(*expr_ctx->root()->data_type())) {
+            return Status::InternalError(
+                    "virtual column {} has type {}, but its expression returns {}",
+                    slot->col_name(), slot->type()->get_name(),
+                    expr_ctx->root()->data_type()->get_name());
+        }
+        expr_ctx->set_materialized_virtual_columns(
+                std::make_shared<const std::vector<bool>>(materialized));
+        _lambda_captured_virtual_columns.emplace_back(position, std::move(expr_ctx));
+        materialized[position] = true;
+    }
+    auto materialized_before_output =
+            std::make_shared<const std::vector<bool>>(std::move(materialized));
+    for (const auto& expr : _output_exprs_ctxs) {
+        expr->set_materialized_virtual_columns(materialized_before_output);
+    }
     _create_timestamp = butil::gettimeofday_ms();
     _data_type_serdes = create_data_type_serdes(tuple_desc()->slots());
     _col_default_values.resize(tuple_desc()->slots().size());
@@ -198,6 +260,16 @@ Status Reusable::init(const TDescriptorTable& t_desc_tbl, const std::vector<TExp
     get_missing_and_include_cids(schema, output_slot_descs, _row_store_column_ids,
                                  _missing_col_uids, _include_col_uids);
 
+    return Status::OK();
+}
+
+Status Reusable::materialize_lambda_captured_virtual_columns(Block* block) const {
+    for (const auto& [position, expr_ctx] : _lambda_captured_virtual_columns) {
+        ColumnPtr column;
+        RETURN_IF_ERROR(expr_ctx->root()->execute_column(expr_ctx.get(), block, nullptr,
+                                                         block->rows(), column));
+        block->replace_by_position(position, column->convert_to_full_column_if_const());
+    }
     return Status::OK();
 }
 
@@ -712,6 +784,8 @@ Status PointQueryExecutor::_output_data() {
         VMysqlResultWriter mysql_writer(buffer, _reusable->output_exprs(), nullptr,
                                         _binary_row_format);
         RETURN_IF_ERROR(mysql_writer.init(_reusable->runtime_state()));
+        RETURN_IF_ERROR(
+                _reusable->materialize_lambda_captured_virtual_columns(_result_block.get()));
         _result_block->clear_names();
         RETURN_IF_ERROR(mysql_writer.write(_reusable->runtime_state(), *_result_block));
         RETURN_IF_ERROR(serialize_block(buffer->get_block(), _response));

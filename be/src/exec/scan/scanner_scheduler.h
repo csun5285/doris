@@ -145,9 +145,6 @@ protected:
 
     static void _scanner_scan(std::shared_ptr<ScannerContext> ctx,
                               std::shared_ptr<ScanTask> scan_task);
-
-    static void _make_sure_virtual_col_is_materialized(const std::shared_ptr<Scanner>& scanner,
-                                                       Block* block);
 };
 
 class ThreadPoolSimplifiedScanScheduler MOCK_REMOVE(final) : public ScannerScheduler {
