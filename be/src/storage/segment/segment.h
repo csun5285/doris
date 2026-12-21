@@ -202,6 +202,16 @@ public:
     std::shared_ptr<const IDataType> get_data_type_of(const TabletColumn& column,
                                                       const StorageReadOptions& read_options);
 
+    // A VARIANT subcolumn path whose storage type resolves to TYPE_VARIANT reads a merged
+    // hierarchy (scalar leaf plus descendants/sparse/doc/nested groups), so a single physical
+    // leaf ColumnReader's ZoneMap cannot summarize the logical column.
+    static bool has_variant_subcolumn_hierarchy_conflict(const TabletColumn& column,
+                                                         const DataTypePtr& storage_data_type) {
+        DORIS_CHECK(storage_data_type != nullptr);
+        return column.is_variant_type() && column.has_path_info() &&
+               storage_data_type->get_primitive_type() == PrimitiveType::TYPE_VARIANT;
+    }
+
     // If column in segment is the same type in schema, then it is safe to apply predicate.
     bool can_apply_predicate_safely(
             int cid, const Schema& schema,

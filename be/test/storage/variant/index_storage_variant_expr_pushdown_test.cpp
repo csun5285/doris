@@ -30,6 +30,8 @@
 #include "exprs/vectorized_fn_call.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/vliteral.h"
+#include "storage/predicate/null_predicate.h"
+#include "storage/rowset/beta_rowset.h"
 #include "testutil/index_storage_test_util.h"
 #include "testutil/mock/mock_slot_ref.h"
 
@@ -93,7 +95,9 @@ VExprSPtr make_string_literal(std::string value) {
     return VLiteral::create_shared(node);
 }
 
-VExprContextSPtr make_is_null_context(int32_t block_column_id, bool is_null) {
+VExprContextSPtr make_is_null_context(
+        int32_t block_column_id, bool is_null,
+        DataTypePtr slot_type = make_nullable(std::make_shared<DataTypeInt32>())) {
     TFunctionName fn_name;
     fn_name.__set_db_name("");
     fn_name.__set_function_name(is_null ? "is_null_pred" : "is_not_null_pred");
@@ -101,7 +105,7 @@ VExprContextSPtr make_is_null_context(int32_t block_column_id, bool is_null) {
     TFunction fn;
     fn.__set_name(fn_name);
     fn.__set_binary_type(TFunctionBinaryType::BUILTIN);
-    fn.__set_arg_types({create_type_desc(PrimitiveType::TYPE_INT)});
+    fn.__set_arg_types({create_type_desc(slot_type->get_primitive_type())});
     fn.__set_ret_type(create_type_desc(PrimitiveType::TYPE_BOOLEAN));
     fn.__set_has_var_args(false);
 
@@ -113,8 +117,7 @@ VExprContextSPtr make_is_null_context(int32_t block_column_id, bool is_null) {
     node.__set_is_nullable(false);
 
     auto root = VectorizedFnCall::create_shared(node);
-    root->add_child(std::make_shared<MockSlotRef>(
-            block_column_id, make_nullable(std::make_shared<DataTypeInt32>())));
+    root->add_child(std::make_shared<MockSlotRef>(block_column_id, std::move(slot_type)));
     return VExprContext::create_shared(root);
 }
 
@@ -466,6 +469,231 @@ TEST_F(IndexStorageVariantExprPushdownTest,
     ASSERT_TRUE(read.has_value()) << read.error();
     EXPECT_EQ(read->rows_read, 1);
     expect_index_filter_stats(read.value(), 5);
+}
+
+TEST_F(IndexStorageVariantExprPushdownTest,
+       HierarchicalVariantSubcolumnSkipsLeafZoneMapAndStatsAgg) {
+    VariantColumnSpec variant;
+    variant.unique_id = kVariantUid;
+    variant.name = "v";
+    variant.max_subcolumns_count = 8;
+    variant.predefined_paths = {
+            VariantPathSpec {.path = "b",
+                             .type = FieldType::OLAP_FIELD_TYPE_INT,
+                             .nullable = true,
+                             .pattern_type = PatternTypePB::MATCH_NAME,
+                             .array_item_type = {},
+                             .array_item_nullable = true},
+    };
+
+    const auto index_case =
+            IndexStorageCaseBuilder("branch42_repro_variant_hierarchical_segment_and_agg")
+                    .tablet_id(110044)
+                    .variant_column(std::move(variant))
+                    .rowset(0, IndexDataSourceSpec::inline_variant(
+                                       {R"({"b": "not_an_int"})", R"({"b": {"c": 456}})"}, 0))
+                    .rowset(1, IndexDataSourceSpec::inline_variant(
+                                       {R"({"b": "bad_1"})", R"({"b": "bad_2"})"}, 100))
+                    .rowset(2, IndexDataSourceSpec::inline_variant({R"({"b": 10})", R"({"b": 20})"},
+                                                                   200))
+                    .build();
+    ASSERT_TRUE(create_tablet(index_case.tablet_options).ok());
+    auto rowsets = write_rowsets(index_case.rowsets);
+    ASSERT_TRUE(rowsets.has_value()) << rowsets.error();
+
+    auto read_schema = build_schema_with_variant_path_column(*tablet_schema(), kVariantUid, "b",
+                                                             FieldType::OLAP_FIELD_TYPE_VARIANT);
+    ASSERT_NE(read_schema, nullptr);
+    auto readable_rowsets =
+            inject_reader_schema_for_rowsets(rowsets.value(), std::move(read_schema));
+    ASSERT_TRUE(readable_rowsets.has_value()) << readable_rowsets.error();
+    const int32_t path_column_id = column_id_by_path("v.b");
+    ASSERT_GE(path_column_id, 0) << dump_schema_paths(*tablet_schema());
+    const auto slot_type = tablet_schema()->column(path_column_id).get_vec_type();
+
+    // 1a. Segment-level VExpr: WHERE v[b] IS NOT NULL on hierarchical rowset 0
+    {
+        IndexReadOptions options;
+        options.return_columns = {0, static_cast<uint32_t>(path_column_id)};
+        options.common_expr_ctxs_push_down.push_back(make_is_null_context(1, false, slot_type));
+        auto res = read_rowsets({readable_rowsets.value()[0]}, std::move(options));
+        ASSERT_TRUE(res.has_value()) << res.error().to_string();
+        EXPECT_EQ(1, res->rows_read);
+        EXPECT_EQ(0, res->stats.expr_zonemap_filtered_segments);
+    }
+
+    // 1b. Segment-level VExpr: WHERE v[b] IS NULL on hierarchical rowset 0
+    {
+        IndexReadOptions options;
+        options.return_columns = {0, static_cast<uint32_t>(path_column_id)};
+        options.common_expr_ctxs_push_down.push_back(make_is_null_context(1, true, slot_type));
+        auto res = read_rowsets({readable_rowsets.value()[0]}, std::move(options));
+        ASSERT_TRUE(res.has_value()) << res.error().to_string();
+        EXPECT_EQ(1, res->rows_read);
+    }
+
+    // 1c. Segment-level ColumnPredicate: NullPredicate(is_null=false) with cast target on
+    // hierarchical rowset 0 must not falsely prune the segment via the physical leaf ZoneMap.
+    {
+        IndexReadOptions options;
+        options.return_columns = {0, static_cast<uint32_t>(path_column_id)};
+        options.target_cast_type_for_variants[tablet_schema()->column(path_column_id).name()] =
+                make_nullable(std::make_shared<DataTypeInt32>());
+        options.predicates.push_back(NullPredicate::create_shared(
+                static_cast<uint32_t>(path_column_id),
+                tablet_schema()->column(path_column_id).name(), false, PrimitiveType::TYPE_INT));
+        auto res = read_rowsets({readable_rowsets.value()[0]}, std::move(options));
+        ASSERT_TRUE(res.has_value()) << res.error().to_string();
+        EXPECT_EQ(2, res->rows_read);
+        EXPECT_EQ(0, res->stats.filtered_segment_number);
+    }
+
+    // 1c-direct. Segment::new_iterator with an uncast ColumnPredicate on hierarchical v.b must
+    // also skip physical leaf match_condition rather than pruning the segment.
+    {
+        auto beta_rs = std::dynamic_pointer_cast<BetaRowset>(readable_rowsets.value()[0]);
+        ASSERT_NE(beta_rs, nullptr);
+        std::vector<segment_v2::SegmentSharedPtr> segments;
+        ASSERT_TRUE(beta_rs->load_segments(&segments).ok());
+        ASSERT_EQ(1U, segments.size());
+
+        auto seg_schema = std::make_shared<Schema>(
+                tablet_schema()->columns(),
+                std::vector<ColumnId> {0, static_cast<ColumnId>(path_column_id)});
+        StorageReadOptions seg_opts;
+        OlapReaderStatistics stats;
+        seg_opts.stats = &stats;
+        seg_opts.tablet_schema = tablet_schema();
+        seg_opts.io_ctx.reader_type = ReaderType::READER_QUERY;
+        auto pred = NullPredicate::create_shared(static_cast<uint32_t>(path_column_id),
+                                                 tablet_schema()->column(path_column_id).name(),
+                                                 false, PrimitiveType::TYPE_VARIANT);
+        auto block_pred = AndBlockColumnPredicate::create_shared();
+        block_pred->add_column_predicate(SingleColumnBlockPredicate::create_unique(pred));
+        seg_opts.col_id_to_predicates.emplace(path_column_id, block_pred);
+        seg_opts.delete_condition_predicates = AndBlockColumnPredicate::create_shared();
+        RuntimeState runtime_state;
+        seg_opts.runtime_state = &runtime_state;
+
+        std::unique_ptr<RowwiseIterator> iter;
+        ASSERT_TRUE(segments[0]->new_iterator(seg_schema, seg_opts, &iter).ok());
+        EXPECT_EQ(0, stats.filtered_segment_number);
+        EXPECT_EQ(0, stats.rows_stats_filtered);
+    }
+
+    // 1d. VStatisticsIterator push_down_agg_type_opt = MINMAX on hierarchical rowset 0
+    {
+        IndexReadOptions options;
+        options.return_columns = {0, static_cast<uint32_t>(path_column_id)};
+        options.push_down_agg_type_opt = TPushAggOp::MINMAX;
+        auto res = read_rowsets({readable_rowsets.value()[0]}, std::move(options));
+        ASSERT_TRUE(res.has_value()) << res.error().to_string();
+        EXPECT_EQ(2, res->rows_read);
+    }
+
+    // 1e. VStatisticsIterator push_down_agg_type_opt = MIX on hierarchical rowset 0
+    {
+        IndexReadOptions options;
+        options.return_columns = {0, static_cast<uint32_t>(path_column_id)};
+        options.push_down_agg_type_opt = TPushAggOp::MIX;
+        auto res = read_rowsets({readable_rowsets.value()[0]}, std::move(options));
+        ASSERT_TRUE(res.has_value()) << res.error().to_string();
+        EXPECT_EQ(2, res->rows_read);
+    }
+
+    // 1f. VStatisticsIterator push_down_agg_type_opt = MIX on pure-leaf rowset 2
+    {
+        IndexReadOptions options;
+        options.return_columns = {0, static_cast<uint32_t>(path_column_id)};
+        options.push_down_agg_type_opt = TPushAggOp::MIX;
+        auto res = read_rowsets({readable_rowsets.value()[2]}, std::move(options));
+        ASSERT_TRUE(res.has_value()) << res.error().to_string();
+        EXPECT_EQ(2, res->rows_read);
+    }
+
+    // 1g. VStatisticsIterator push_down_agg_type_opt = COUNT with extracted subcolumn must
+    // fall back to SegmentIterator so non-null values are actually read rather than zeroed.
+    {
+        IndexReadOptions options;
+        options.return_columns = {0, static_cast<uint32_t>(path_column_id)};
+        options.push_down_agg_type_opt = TPushAggOp::COUNT;
+        auto res = read_rowsets({readable_rowsets.value()[0]}, std::move(options));
+        ASSERT_TRUE(res.has_value()) << res.error().to_string();
+        EXPECT_EQ(2, res->rows_read);
+    }
+
+    // 1h. Control: Pure-leaf all-NULL rowset 1 still prunes on IS NOT NULL
+    {
+        IndexReadOptions options;
+        options.return_columns = {0, static_cast<uint32_t>(path_column_id)};
+        options.common_expr_ctxs_push_down.push_back(make_is_null_context(1, false, slot_type));
+        auto res = read_rowsets({readable_rowsets.value()[1]}, std::move(options));
+        ASSERT_TRUE(res.has_value()) << res.error().to_string();
+        EXPECT_EQ(0, res->rows_read);
+        EXPECT_EQ(1, res->stats.expr_zonemap_filtered_segments);
+    }
+}
+
+TEST_F(IndexStorageVariantExprPushdownTest, HierarchicalVariantSubcolumnSkipsLeafPageZoneMap) {
+    // 16384 INT values fill the first 64KB Bitshuffle data page on physical scalar leaf v.b,
+    // forcing the trailing nested-object rows into a second all-NULL leaf page.
+    constexpr size_t kScalarRows = 16384;
+    constexpr size_t kNestedRows = 100;
+
+    VariantColumnSpec variant;
+    variant.unique_id = kVariantUid;
+    variant.name = "v";
+    variant.max_subcolumns_count = 8;
+    variant.predefined_paths = {
+            VariantPathSpec {.path = "b",
+                             .type = FieldType::OLAP_FIELD_TYPE_INT,
+                             .nullable = true,
+                             .pattern_type = PatternTypePB::MATCH_NAME,
+                             .array_item_type = {},
+                             .array_item_nullable = true},
+    };
+
+    std::vector<std::string> jsons;
+    jsons.reserve(kScalarRows + kNestedRows);
+    for (size_t i = 0; i < kScalarRows; ++i) {
+        jsons.emplace_back(R"({"b": )" + std::to_string(static_cast<int32_t>(i * 1000003U)) + "}");
+    }
+    for (size_t i = 0; i < kNestedRows; ++i) {
+        jsons.emplace_back(R"({"b": {"c": 456}})");
+    }
+
+    IndexTabletOptions options;
+    options.tablet_id = 110045;
+    options.storage_page_size = 4096;
+    options.variant_columns.push_back(std::move(variant));
+
+    IndexRowsetSpec rowset;
+    rowset.version = 0;
+    rowset.max_rows_per_segment = static_cast<int64_t>(kScalarRows + kNestedRows);
+    rowset.data_sources.push_back(IndexDataSourceSpec::inline_variant(std::move(jsons), 0));
+
+    ASSERT_TRUE(create_tablet(options).ok());
+    auto rowsets = write_rowsets({rowset});
+    ASSERT_TRUE(rowsets.has_value()) << rowsets.error();
+
+    auto read_schema = build_schema_with_variant_path_column(*tablet_schema(), kVariantUid, "b",
+                                                             FieldType::OLAP_FIELD_TYPE_VARIANT);
+    ASSERT_NE(read_schema, nullptr);
+    auto readable_rowsets =
+            inject_reader_schema_for_rowsets(rowsets.value(), std::move(read_schema));
+    ASSERT_TRUE(readable_rowsets.has_value()) << readable_rowsets.error();
+    const int32_t path_column_id = column_id_by_path("v.b");
+    ASSERT_GE(path_column_id, 0) << dump_schema_paths(*tablet_schema());
+    const auto slot_type = tablet_schema()->column(path_column_id).get_vec_type();
+
+    IndexReadOptions read_opts;
+    read_opts.return_columns = {0, static_cast<uint32_t>(path_column_id)};
+    read_opts.common_expr_ctxs_push_down.push_back(make_is_null_context(1, false, slot_type));
+    auto res = read_rowsets(readable_rowsets.value(), std::move(read_opts));
+    ASSERT_TRUE(res.has_value()) << res.error();
+    EXPECT_EQ(static_cast<int64_t>(kScalarRows + kNestedRows), res->rows_read);
+    EXPECT_EQ(0, res->stats.expr_zonemap_filtered_segments);
+    EXPECT_EQ(0, res->stats.expr_zonemap_filtered_pages);
 }
 
 } // namespace doris::index_storage_test

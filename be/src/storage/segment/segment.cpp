@@ -131,7 +131,8 @@ Status build_segment_zonemap_context(Segment* segment, const Schema& schema,
             continue;
         }
         auto data_type = segment->get_data_type_of(*tablet_column, read_options);
-        if (data_type == nullptr) {
+        if (data_type == nullptr ||
+            Segment::has_variant_subcolumn_hierarchy_conflict(*tablet_column, data_type)) {
             continue;
         }
         ZoneMapEvalContext::SlotZoneMap slot_zone_map;
@@ -160,6 +161,16 @@ Status build_segment_zonemap_context(Segment* segment, const Schema& schema,
 bool pushdown_zonemap_minmax_forced(const StorageReadOptions& read_options) {
     return read_options.push_down_agg_type_opt == TPushAggOp::MINMAX &&
            read_options.runtime_state->query_options().force_pushdown_zonemap_minmax;
+}
+
+bool schema_has_variant_column(const Schema& schema) {
+    for (size_t i = 0; i < schema.num_column_ids(); ++i) {
+        const auto* col = schema.column(schema.column_id(i));
+        if (col->is_variant_type() || col->has_path_info()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 Status segment_zone_maps_can_answer_agg(Segment* segment, const Schema& schema,
@@ -440,6 +451,12 @@ Status Segment::new_iterator(SchemaSPtr schema, const StorageReadOptions& read_o
             continue;
         }
         const TabletColumn& col = read_options.tablet_schema->column(column_id);
+        if (col.is_variant_type() && col.has_path_info()) {
+            auto data_type = get_data_type_of(col, read_options);
+            if (data_type == nullptr || has_variant_subcolumn_hierarchy_conflict(col, data_type)) {
+                continue;
+            }
+        }
         std::shared_ptr<ColumnReader> reader;
         Status st = get_column_reader(col, &reader, read_options.stats, &read_options.io_ctx);
         // not found in this segment, skip
@@ -498,9 +515,24 @@ Status Segment::new_iterator(SchemaSPtr schema, const StorageReadOptions& read_o
             agg != TPushAggOp::NONE && agg != TPushAggOp::COUNT_ON_INDEX &&
             (forced || read_options.delete_condition_predicates->num_of_column_predicate() == 0);
     // COUNT only fills defaults, every other aggregate reads min/max out of the zone maps.
-    if (use_statistics_iterator && !forced && agg != TPushAggOp::COUNT) {
-        RETURN_IF_ERROR(segment_zone_maps_can_answer_agg(this, *schema, read_options,
-                                                         &use_statistics_iterator));
+    if (use_statistics_iterator) {
+        if (agg == TPushAggOp::COUNT) {
+            // Extracted VARIANT subcolumns are nullable even when the root column is NOT NULL;
+            // VStatisticsIterator only fills NULL defaults and cannot count non-null values.
+            for (size_t i = 0; i < schema->num_column_ids(); ++i) {
+                if (schema->column(schema->column_id(i))->has_path_info()) {
+                    use_statistics_iterator = false;
+                    break;
+                }
+            }
+        } else if (schema_has_variant_column(*schema)) {
+            // MINMAX / MIX materialize scalar zone map bounds via next_batch_of_zone_map, which
+            // VARIANT columns and subcolumns cannot populate into ColumnVariant.
+            use_statistics_iterator = false;
+        } else if (!forced) {
+            RETURN_IF_ERROR(segment_zone_maps_can_answer_agg(this, *schema, read_options,
+                                                             &use_statistics_iterator));
+        }
     }
     if (use_statistics_iterator) {
         iter->reset(new_vstatistics_iterator(this->shared_from_this(), *schema));

@@ -3919,6 +3919,11 @@ Status SegmentIterator::_apply_expr_zonemap_to_row_ranges(const VExprContextSPtr
         if (tablet_column == nullptr) {
             continue;
         }
+        auto data_type = _segment->get_data_type_of(*tablet_column, _opts);
+        if (data_type == nullptr ||
+            Segment::has_variant_subcolumn_hierarchy_conflict(*tablet_column, data_type)) {
+            continue;
+        }
         std::shared_ptr<ColumnReader> reader;
         Status st =
                 _segment->get_column_reader(*tablet_column, &reader, _opts.stats, &_opts.io_ctx);
@@ -3932,10 +3937,6 @@ Status SegmentIterator::_apply_expr_zonemap_to_row_ranges(const VExprContextSPtr
         const std::vector<ZoneMapPB>* page_zone_maps = nullptr;
         RETURN_IF_ERROR(reader->get_page_zone_maps(iter_opts, &page_zone_maps));
         if (page_zone_maps == nullptr || page_zone_maps->empty()) {
-            continue;
-        }
-        auto data_type = _segment->get_data_type_of(*tablet_column, _opts);
-        if (data_type == nullptr) {
             continue;
         }
 

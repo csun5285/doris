@@ -18,9 +18,14 @@
 package org.apache.doris.nereids.rules.rewrite;
 
 import org.apache.doris.analysis.IndexDef.IndexType;
+import org.apache.doris.catalog.AggregateType;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DatabaseIf;
+import org.apache.doris.catalog.HashDistributionInfo;
 import org.apache.doris.catalog.Index;
+import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.datasource.CatalogIf;
@@ -34,6 +39,7 @@ import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.IsNull;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Max;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Min;
@@ -58,6 +64,7 @@ import org.apache.doris.nereids.util.MemoPatternMatchSupported;
 import org.apache.doris.nereids.util.MemoTestUtils;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.nereids.util.PlanConstructor;
+import org.apache.doris.thrift.TStorageType;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
@@ -422,6 +429,70 @@ public class PhysicalStorageLayerAggregateTest implements MemoPatternMatchSuppor
                         )
                     )
                 );
+    }
+
+    @Test
+    void testVariantSubcolumnAndMixAggNotPushedDown() {
+        Column kCol = new Column("k", Type.INT, true, AggregateType.NONE, false, "0", "");
+        Column vCol = new Column("v", Type.VARIANT, false, AggregateType.NONE, false, null, "");
+        ImmutableList<Column> columns = ImmutableList.of(kCol, vCol);
+        HashDistributionInfo distInfo = new HashDistributionInfo(1, ImmutableList.of(kCol));
+        OlapTable table = new OlapTable(100L, "t_variant_agg", columns, KeysType.DUP_KEYS,
+                new PartitionInfo(), distInfo);
+        table.setIndexMeta(-1, "t_variant_agg", table.getFullSchema(), 0, 0, (short) 0,
+                TStorageType.COLUMN, KeysType.DUP_KEYS);
+
+        LogicalOlapScan olapScan = new LogicalOlapScan(RelationId.createGenerator().getNextId(), table,
+                ImmutableList.of("db"));
+        SlotReference kSlot = (SlotReference) olapScan.getOutput().get(0);
+        SlotReference vSlot = (SlotReference) olapScan.getOutput().get(1);
+        SlotReference vbSlot = vSlot.withSubPath(ImmutableList.of("b"));
+
+        LogicalOlapScan scanWithSubcol = (LogicalOlapScan) olapScan.withOperativeSlots(
+                ImmutableList.of(kSlot, vbSlot));
+        LogicalProject<LogicalOlapScan> projectSubcol = new LogicalProject<>(
+                ImmutableList.of(new Alias(vbSlot, "vb"), kSlot), scanWithSubcol);
+
+        // COUNT(v['b']) on VARIANT NOT NULL must not push COUNT because subcolumn slot is nullable.
+        LogicalAggregate<LogicalProject<LogicalOlapScan>> countSubcolAgg = new LogicalAggregate<>(
+                Collections.emptyList(),
+                ImmutableList.of(new Alias(new Count(projectSubcol.getOutput().get(0)), "cnt_vb")),
+                true, Optional.empty(), projectSubcol);
+        PlanChecker.from(MemoTestUtils.createCascadesContext(countSubcolAgg))
+                .applyImplementation(storageLayerAggregateWithProject())
+                .matches(logicalAggregate(logicalProject(logicalOlapScan())));
+
+        // MIN(k), COUNT(v['b']) must not push MIX on VARIANT subcolumn.
+        LogicalAggregate<LogicalProject<LogicalOlapScan>> mixSubcolAgg = new LogicalAggregate<>(
+                Collections.emptyList(),
+                ImmutableList.of(
+                        new Alias(new Min(projectSubcol.getOutput().get(1)), "min_k"),
+                        new Alias(new Count(projectSubcol.getOutput().get(0)), "cnt_vb")),
+                true, Optional.empty(), projectSubcol);
+        PlanChecker.from(MemoTestUtils.createCascadesContext(mixSubcolAgg))
+                .applyImplementation(storageLayerAggregateWithProject())
+                .matches(logicalAggregate(logicalProject(logicalOlapScan())));
+
+        // MIN(k), COUNT(v) on VARIANT NOT NULL must not push MIX because VARIANT has no zone map.
+        LogicalAggregate<LogicalOlapScan> mixRootAgg = new LogicalAggregate<>(
+                Collections.emptyList(),
+                ImmutableList.of(
+                        new Alias(new Min(kSlot), "min_k"),
+                        new Alias(new Count(vSlot), "cnt_v")),
+                true, Optional.empty(), olapScan);
+        PlanChecker.from(MemoTestUtils.createCascadesContext(mixRootAgg))
+                .applyImplementation(storageLayerAggregateWithoutProject())
+                .matches(logicalAggregate(logicalOlapScan()));
+
+        // COUNT(v) on VARIANT NOT NULL root can still push COUNT.
+        LogicalAggregate<LogicalOlapScan> countRootAgg = new LogicalAggregate<>(
+                Collections.emptyList(),
+                ImmutableList.of(new Alias(new Count(vSlot), "cnt_v")),
+                true, Optional.empty(), olapScan);
+        PlanChecker.from(MemoTestUtils.createCascadesContext(countRootAgg))
+                .applyImplementation(storageLayerAggregateWithoutProject())
+                .matches(logicalAggregate(
+                        physicalStorageLayerAggregate().when(a -> a.getAggOp() == PushDownAggOp.COUNT)));
     }
 
     private Rule storageLayerAggregateWithoutProject() {
