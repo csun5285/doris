@@ -36,6 +36,7 @@
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_variant.h"
 #include "exprs/function/function.h"
+#include "exprs/vcast_expr.h"
 #include "exprs/vectorized_fn_call.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
@@ -304,10 +305,24 @@ DescriptorTbl* create_test_descriptor_table(ObjectPool* object_pool,
     return descriptor_table;
 }
 
-size_t evaluate_index_call_count(const DataTypePtr& slot_type, const DataTypePtr& storage_type) {
+// The operand is CAST(slot AS cast_type), or the slot itself without a cast_type.
+size_t evaluate_index_call_count(const DataTypePtr& slot_type, const DataTypePtr& storage_type,
+                                 const DataTypePtr& cast_type = nullptr) {
     auto function = std::make_shared<RecordingIndexFunction>();
     auto expr = std::make_shared<TestIndexExpr>(function);
-    expr->add_child(std::make_shared<VSlotRef>(0, 0, 0, slot_type, "c0"));
+    VExprSPtr operand = std::make_shared<VSlotRef>(0, 0, 0, slot_type, "c0");
+    if (cast_type != nullptr) {
+        TExprNode cast_node;
+        cast_node.__set_node_type(TExprNodeType::CAST_EXPR);
+        cast_node.__set_opcode(TExprOpcode::CAST);
+        cast_node.__set_num_children(1);
+        cast_node.__set_type(cast_type->to_thrift());
+        cast_node.__set_is_nullable(cast_type->is_nullable());
+        auto cast = std::make_shared<VCastExpr>(cast_node);
+        cast->add_child(operand);
+        operand = cast;
+    }
+    expr->add_child(operand);
     VExprContext context(expr);
 
     std::vector<std::unique_ptr<segment_v2::IndexIterator>> index_iterators;
@@ -358,6 +373,30 @@ TEST(TExprInvertedIndexTest, SlotTypeMustMatchSegmentStorageType) {
     EXPECT_EQ(evaluate_index_call_count(std::make_shared<DataTypeVariant>(),
                                         std::make_shared<DataTypeVariant>()),
               0);
+}
+
+// `select v['a'] from t where v['a'] = 'x'` keeps the slot VARIANT and filters on
+// CAST(v['a'] AS STRING). The index still serves the filter when the segment stores strings.
+TEST(TExprInvertedIndexTest, CastOfSlotUsesIndexOnlyWhenItGivesTheStoredValues) {
+    const auto variant_type = make_nullable(std::make_shared<DataTypeVariant>());
+    const auto int_type = make_nullable(std::make_shared<DataTypeInt32>());
+    const auto bigint_type = make_nullable(std::make_shared<DataTypeInt64>());
+    const auto string_type = make_nullable(std::make_shared<DataTypeString>());
+    const auto varchar_type =
+            make_nullable(std::make_shared<DataTypeString>(5, PrimitiveType::TYPE_VARCHAR));
+
+    EXPECT_EQ(evaluate_index_call_count(variant_type, string_type, string_type), 1);
+    EXPECT_EQ(evaluate_index_call_count(variant_type, string_type, varchar_type), 1);
+    EXPECT_EQ(evaluate_index_call_count(string_type, string_type, varchar_type), 1);
+    EXPECT_EQ(evaluate_index_call_count(variant_type, bigint_type, bigint_type), 1);
+
+    // The cast changes the stored values.
+    EXPECT_EQ(evaluate_index_call_count(variant_type, bigint_type, string_type), 0);
+    EXPECT_EQ(evaluate_index_call_count(variant_type, string_type, bigint_type), 0);
+    // The slot already changed them: a stored '05' is the string '5' after CAST(INT AS STRING).
+    EXPECT_EQ(evaluate_index_call_count(int_type, string_type, string_type), 0);
+    // The segment stores mixed values.
+    EXPECT_EQ(evaluate_index_call_count(variant_type, variant_type, string_type), 0);
 }
 
 TEST(TExprInvertedIndexTest, SlotGetsSubpathStateFromDescriptor) {

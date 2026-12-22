@@ -29,7 +29,7 @@
 using namespace doris;
 
 TEST(IdFileMapTest, BasicOperations) {
-    IdFileMap id_file_map(1024);
+    IdFileMap id_file_map(1024, "UTC");
 
     // Test adding a file mapping
 
@@ -80,7 +80,7 @@ TEST(IdFileMapTest, BasicOperations) {
 }
 
 TEST(IdFileMapTest, ConcurrentAddAndGet) {
-    IdFileMap id_file_map(1024);
+    IdFileMap id_file_map(1024, "UTC");
     std::vector<std::thread> threads;
 
     int64_t tablet_id = 1;
@@ -113,20 +113,20 @@ TEST(IdManagerTest, BasicOperations) {
 
     // Test adding an IdFileMap
     UniqueId query_id1 = UniqueId::gen_uid();
-    auto id_file_map1 = id_manager.add_id_file_map(query_id1, 1024);
+    auto id_file_map1 = id_manager.add_id_file_map(query_id1, 1024, "UTC");
     EXPECT_NE(id_file_map1, nullptr);
 
     UniqueId query_id2 = UniqueId::gen_uid();
-    auto id_file_map2 = id_manager.add_id_file_map(query_id2, 1024);
+    auto id_file_map2 = id_manager.add_id_file_map(query_id2, 1024, "UTC");
     EXPECT_NE(id_file_map2, nullptr);
 
     // Test getting an existing IdFileMap
-    auto retrieved_id_file_map1 = id_manager.add_id_file_map(query_id1, 1024);
+    auto retrieved_id_file_map1 = id_manager.add_id_file_map(query_id1, 1024, "UTC");
     EXPECT_EQ(retrieved_id_file_map1, id_file_map1);
 
     // Test removing an IdFileMap
     id_manager.remove_id_file_map(query_id1);
-    auto retrieved_id_file_map2 = id_manager.add_id_file_map(query_id1, 1024);
+    auto retrieved_id_file_map2 = id_manager.add_id_file_map(query_id1, 1024, "UTC");
     EXPECT_NE(retrieved_id_file_map2, id_file_map1);
 }
 
@@ -138,11 +138,11 @@ TEST(IdManagerTest, ConcurrentAddAndRemove) {
         threads.emplace_back([&]() {
             for (int j = 0; j < 10; ++j) {
                 UniqueId query_id = UniqueId::gen_uid();
-                auto id_file_map = id_manager.add_id_file_map(query_id, 1024);
+                auto id_file_map = id_manager.add_id_file_map(query_id, 1024, "UTC");
                 EXPECT_NE(id_file_map, nullptr);
 
                 id_manager.remove_id_file_map(query_id);
-                auto retrieved_id_file_map = id_manager.add_id_file_map(query_id, 1024);
+                auto retrieved_id_file_map = id_manager.add_id_file_map(query_id, 1024, "UTC");
                 EXPECT_NE(retrieved_id_file_map, id_file_map);
             }
         });

@@ -1199,6 +1199,7 @@ Status RowIdStorageReader::read_doris_format_row(
                 iterator_item.storage_read_options.io_ctx.reader_type = ReaderType::READER_QUERY;
                 iterator_item.storage_read_options.io_ctx.file_cache_miss_policy =
                         file_cache_miss_policy;
+                iterator_item.storage_read_options.time_zone = id_file_map->time_zone();
                 // A rowid fetch bypasses TabletReader, so copy the rowset context it would have
                 // supplied. For example, a rowset with commit_tso=100 must expose 100 through
                 // __DORIS_COMMIT_TSO_COL__ instead of its on-disk placeholder 0.

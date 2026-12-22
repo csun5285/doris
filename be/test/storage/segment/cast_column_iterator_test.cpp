@@ -119,8 +119,9 @@ public:
                    const std::vector<ZoneMap>& page_zone_maps)
             : _segment_zone_map(std::move(segment_zone_map)) {
         auto inner = std::make_unique<TestStorageIterator>(storage_type, page_zone_maps);
-        _iterator =
-                std::make_unique<CastColumnIterator>(std::move(inner), storage_type, target_type);
+        _iterator = std::make_unique<CastColumnIterator>(std::move(inner), storage_type,
+                                                         target_type, CastSemantics::kDirect,
+                                                         TimezoneUtils::default_time_zone);
         cast_zone_map(storage_type, target_type, &_segment_zone_map);
     }
 
@@ -271,7 +272,8 @@ TEST(CastColumnIteratorTest, UncastableZoneMapReportsNoPages) {
             std::vector<ZoneMap> {make_zone_map<TYPE_INT>(-5, 5)});
     const auto* storage = inner.get();
     CastColumnIterator iterator(std::move(inner), std::make_shared<DataTypeInt32>(),
-                                std::make_shared<DataTypeInt8>());
+                                std::make_shared<DataTypeInt8>(), CastSemantics::kDirect,
+                                TimezoneUtils::default_time_zone);
     size_t page_count = 1;
     ASSERT_TRUE(iterator.get_page_zone_map_count(&page_count).ok());
     EXPECT_EQ(page_count, 0);
@@ -280,8 +282,8 @@ TEST(CastColumnIteratorTest, UncastableZoneMapReportsNoPages) {
 
 TEST(CastColumnIteratorTest, CastsEveryBatchAndAppends) {
     CastColumnIterator iterator(std::make_unique<TestStorageIterator>(),
-                                std::make_shared<DataTypeInt8>(),
-                                std::make_shared<DataTypeInt64>());
+                                std::make_shared<DataTypeInt8>(), std::make_shared<DataTypeInt64>(),
+                                CastSemantics::kDirect, TimezoneUtils::default_time_zone);
     ASSERT_TRUE(iterator.init({}).ok());
     MutableColumnPtr values = ColumnInt64::create();
     bool has_null = true;
@@ -310,8 +312,8 @@ TEST(CastColumnIteratorTest, StorageBufferFollowsTargetNullability) {
         }
         auto inner = std::make_unique<TestStorageIterator>();
         const auto* storage = inner.get();
-        CastColumnIterator iterator(std::move(inner), std::make_shared<DataTypeInt8>(),
-                                    target_type);
+        CastColumnIterator iterator(std::move(inner), std::make_shared<DataTypeInt8>(), target_type,
+                                    CastSemantics::kDirect, TimezoneUtils::default_time_zone);
         ASSERT_TRUE(iterator.init({}).ok());
         MutableColumnPtr values = target_type->create_column();
         size_t rows = 3;
@@ -323,11 +325,58 @@ TEST(CastColumnIteratorTest, StorageBufferFollowsTargetNullability) {
     }
 }
 
+// A scalar has no direct cast to an array. A VARIANT value that is not an array casts to NULL, so a
+// query on `CAST(v['a'] AS ARRAY<BIGINT>)` can read a segment where every `a` is a number.
+TEST(CastColumnIteratorTest, ScalarReadAsArrayDependsOnSemantics) {
+    const DataTypePtr target_type = make_nullable(
+            std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeInt64>())));
+    for (const auto semantics : {CastSemantics::kDirect, CastSemantics::kVariant}) {
+        const bool through_variant = semantics == CastSemantics::kVariant;
+        SCOPED_TRACE(through_variant);
+        CastColumnIterator iterator(std::make_unique<TestStorageIterator>(),
+                                    std::make_shared<DataTypeInt8>(), target_type, semantics,
+                                    TimezoneUtils::default_time_zone);
+        ASSERT_TRUE(iterator.init({}).ok());
+        MutableColumnPtr values = target_type->create_column();
+        size_t rows = 3;
+        bool has_null = false;
+        const Status status = iterator.next_batch(&rows, values, &has_null);
+        ASSERT_EQ(status.ok(), through_variant) << status;
+        if (through_variant) {
+            ASSERT_EQ(values->size(), 3);
+            EXPECT_TRUE(has_null);
+            EXPECT_TRUE(values->only_null());
+        }
+    }
+}
+
+// For a scalar target both ways give the same values.
+TEST(CastColumnIteratorTest, ScalarCastThroughVariantKeepsValues) {
+    const DataTypePtr target_type = make_nullable(std::make_shared<DataTypeInt64>());
+    CastColumnIterator iterator(std::make_unique<TestStorageIterator>(),
+                                std::make_shared<DataTypeInt8>(), target_type,
+                                CastSemantics::kVariant, TimezoneUtils::default_time_zone);
+    ASSERT_TRUE(iterator.init({}).ok());
+    MutableColumnPtr values = target_type->create_column();
+    bool has_null = true;
+    for (int batch = 0; batch < 2; ++batch) {
+        size_t rows = 2;
+        ASSERT_TRUE(iterator.next_batch(&rows, values, &has_null).ok());
+        EXPECT_FALSE(has_null);
+    }
+    ASSERT_EQ(values->size(), 4);
+    for (size_t i = 0; i < values->size(); ++i) {
+        EXPECT_FALSE(values->is_null_at(i));
+        EXPECT_EQ(remove_nullable(values->get_ptr())->get_int(i), i);
+    }
+}
+
 TEST(CastColumnIteratorTest, ForwardsReadAhead) {
     auto inner = std::make_unique<TestStorageIterator>();
     const auto* storage = inner.get();
     CastColumnIterator iterator(std::move(inner), std::make_shared<DataTypeInt8>(),
-                                std::make_shared<DataTypeInt64>());
+                                std::make_shared<DataTypeInt64>(), CastSemantics::kDirect,
+                                TimezoneUtils::default_time_zone);
     const rowid_t rowid = 3;
     ASSERT_TRUE(iterator.prepare_read_ahead(ExactRowReadAheadHint {{&rowid, 1}}).ok());
     EXPECT_EQ(storage->read_ahead_calls, 1);

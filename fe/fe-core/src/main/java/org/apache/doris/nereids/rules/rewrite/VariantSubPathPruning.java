@@ -20,6 +20,7 @@ package org.apache.doris.nereids.rules.rewrite;
 import org.apache.doris.catalog.OlapChangelogTableWrapper;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.DebugUtil;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.jobs.JobContext;
 import org.apache.doris.nereids.properties.OrderKey;
@@ -128,9 +129,23 @@ public class VariantSubPathPruning implements CustomRewriter {
             }
             return plan;
         } else {
-            computeNarrowTypes(plan, context);
+            StatementContext statementContext = jobContext.getCascadesContext().getStatementContext();
+            if (!isMatchedWithMaterializedView(statementContext)) {
+                computeNarrowTypes(plan, context);
+            }
             return plan.accept(VariantSubPathReplacer.INSTANCE, context);
         }
+    }
+
+    // Whether the plan is the definition of a materialized view, or a query that one may answer. The two are matched
+    // by comparing expressions, so the same expression must have the same form in both. Narrowing breaks that,
+    // because it depends on the other uses of the sub path: CAST(v['a'] AS INT) becomes an INT slot in one plan and
+    // stays a cast of a VARIANT slot in the other. Slots are matched by column and sub path only, so an INT v['a'] of
+    // the view would also be taken for a STRING v['a'] of the query.
+    private static boolean isMatchedWithMaterializedView(StatementContext statementContext) {
+        return statementContext.isForceRecordTmpPlan()
+                || !statementContext.getCandidateMTMVs().isEmpty()
+                || !statementContext.getCandidateMVs().isEmpty();
     }
 
     // Determine, for each (root slot, sub path) that pruning will push down, whether some use of it casts

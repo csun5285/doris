@@ -313,6 +313,20 @@ bool may_need_storage_cast(const DataTypePtr& type) {
            is_ip(primitive);
 }
 
+// Casting VARIANT to an array of strings turns a null element into the string "null", so for a
+// VARIANT sub path even an equal stored type is not yet the requested value.
+bool is_array_of_strings(const DataTypePtr& type) {
+    DataTypePtr element_type = remove_nullable(type);
+    if (element_type->get_primitive_type() != TYPE_ARRAY) {
+        return false;
+    }
+    while (element_type->get_primitive_type() == TYPE_ARRAY) {
+        element_type = remove_nullable(
+                assert_cast<const DataTypeArray*>(element_type.get())->get_nested_type());
+    }
+    return is_string_type(element_type->get_primitive_type());
+}
+
 // The type the iterator of `reader` decodes for an ordinary column that is read as `read_type`.
 DataTypePtr storage_type_of_reader(const ColumnReader& reader, const DataTypePtr& read_type) {
     if (dynamic_cast<const ConstantColumnReader*>(&reader) != nullptr ||
@@ -1111,6 +1125,7 @@ Status Segment::new_column_iterator(
     DCHECK(reader != nullptr);
     DataTypePtr expected_type = tablet_column.get_vec_type();
     DataTypePtr storage_type;
+    CastSemantics cast_semantics = CastSemantics::kDirect;
     // The concrete reader matters here, not only its meta type. For example, an old segment
     // predating `ADD COLUMN v VARIANT` gets a VARIANT-typed ConstantColumnReader and must emit
     // NULL instead of being cast to VariantColumnReader.
@@ -1129,6 +1144,14 @@ Status Segment::new_column_iterator(
         RETURN_IF_ERROR(variant_reader->new_iterator(iter, &tablet_column, opt,
                                                      _column_reader_cache.get(),
                                                      sparse_column_cache_ptr, &storage_type));
+        // Compaction reads sub paths as concrete types too, but it rewrites the stored values and
+        // must not change them: a cast through VARIANT would store a null array element as the
+        // string "null".
+        if (opt->io_ctx.reader_type == ReaderType::READER_QUERY &&
+            storage_type->get_primitive_type() != TYPE_VARIANT &&
+            expected_type->get_primitive_type() != TYPE_VARIANT) {
+            cast_semantics = CastSemantics::kVariant;
+        }
     } else {
         RETURN_IF_ERROR(reader->new_iterator(iter, &tablet_column, opt));
         storage_type = storage_type_of_reader(*reader, expected_type);
@@ -1172,9 +1195,11 @@ Status Segment::new_column_iterator(
     // added: for `ALTER TABLE t MODIFY COLUMN c INT NULL` on a NOT NULL column, they fill the null
     // map of old segments with zeros, and bloom filters, dictionaries and the `c.NULL` access path
     // keep working. Stored values that differ from the requested type are cast at this boundary.
-    if (classify_type_relation(storage_type, expected_type) > TypeRelation::kNullableWidened) {
+    if (classify_type_relation(storage_type, expected_type) > TypeRelation::kNullableWidened ||
+        (cast_semantics == CastSemantics::kVariant && is_array_of_strings(expected_type))) {
         *iter = std::make_unique<CastColumnIterator>(std::move(*iter), std::move(storage_type),
-                                                     std::move(expected_type));
+                                                     std::move(expected_type), cast_semantics,
+                                                     opt->time_zone);
     }
     return Status::OK();
 }

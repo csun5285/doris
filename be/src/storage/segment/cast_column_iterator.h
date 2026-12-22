@@ -19,6 +19,8 @@
 
 #include <cstddef>
 #include <map>
+#include <optional>
+#include <string>
 #include <vector>
 
 #include "common/status.h"
@@ -27,6 +29,17 @@
 #include "storage/segment/column_reader.h"
 
 namespace doris::segment_v2 {
+
+enum class CastSemantics {
+    // CAST(stored value AS target).
+    kDirect,
+    // CAST(CAST(stored value AS VARIANT) AS target), for a query that reads a VARIANT sub path as a
+    // concrete type. How a path is stored is up to each segment, so the query must see what a cast
+    // of the VARIANT value gives. The two differ for arrays and for pairs without a direct cast: a
+    // stored INT read as ARRAY<INT> is NULL here and an error with kDirect, and [1, null] read as
+    // STRING is `[1,null]` here and `[1, null]` with kDirect.
+    kVariant,
+};
 
 // Materializes a column as the type a query reads it as, `target_type`, when the segment stores
 // other values, `storage_type`. The inner iterator does all physical work; this one casts each
@@ -41,7 +54,8 @@ namespace doris::segment_v2 {
 // iterator before it is wrapped.
 class CastColumnIterator final : public ColumnIterator {
 public:
-    CastColumnIterator(ColumnIteratorUPtr inner, DataTypePtr storage_type, DataTypePtr target_type);
+    CastColumnIterator(ColumnIteratorUPtr inner, DataTypePtr storage_type, DataTypePtr target_type,
+                       CastSemantics semantics, std::string time_zone);
 
     Status init(const ColumnIteratorOptions& opts) override;
 
@@ -106,7 +120,11 @@ private:
     // The type of _storage_column: what the segment stores, nullable whenever the target is.
     DataTypePtr _storage_type;
     DataTypePtr _target_type;
+    // The first step of CastSemantics::kVariant.
+    std::optional<PreparedCast> _cast_to_variant;
+    // From the storage type, or from VARIANT when there is a first step.
     PreparedCast _cast;
+    std::string _time_zone;
     MutableColumnPtr _storage_column;
 };
 

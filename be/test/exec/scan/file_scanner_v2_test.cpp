@@ -2739,7 +2739,7 @@ TEST(FileScannerV2Test, GeneratedChildrenKeepOneGlobalRowIdSourceMapping) {
     EXPECT_EQ(first.source_identity_range().start_offset, source_range->start_offset);
     EXPECT_EQ(second.source_identity_range().start_offset, source_range->start_offset);
 
-    IdFileMap id_file_map(0);
+    IdFileMap id_file_map(0, "UTC");
     const auto first_id = id_file_map.get_file_mapping_id(
             std::make_shared<FileMapping>(7, first.source_identity_range(), false));
     const auto second_id = id_file_map.get_file_mapping_id(

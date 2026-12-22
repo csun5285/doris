@@ -49,7 +49,9 @@ suite("test_variant_array_subscript", "p0") {
             FROM test_variant_array_subscript
         """
         contains "subColPath=[items, type]"
-        contains "element_at(CAST(v"
-        notContains "element_at(CAST(element_at(element_at("
+        // The scan reads the sub path as ARRAY<STRING> itself, so no cast is left above it.
+        contains "type=array<text>"
+        contains "element_at(v"
+        notContains "element_at(CAST("
     }
 }

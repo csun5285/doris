@@ -35,6 +35,7 @@
 #include "storage/segment/row_ranges.h"
 #include "storage/segment/variant/variant_compaction_paths.h"
 #include "storage/tablet/tablet_schema.h"
+#include "util/timezone_utils.h"
 
 namespace doris {
 
@@ -158,6 +159,9 @@ public:
     std::set<ColumnId> extra_columns;
     // runtime state
     RuntimeState* runtime_state = nullptr;
+    // Of the session of the query, for casts of VARIANT sub paths. Fetches by row id have no
+    // runtime_state but need it too.
+    std::string time_zone = TimezoneUtils::default_time_zone;
     RowsetId rowset_id;
     Version version;
     TsoRange commit_tso;

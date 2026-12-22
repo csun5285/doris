@@ -79,11 +79,12 @@ namespace doris {
 class RowDescriptor;
 class RuntimeState;
 
-bool VExpr::can_evaluate_inverted_index_on_slot(const DataTypePtr& storage_type,
-                                                const VSlotRef& slot_ref) const {
+namespace {
+
+// Whether the values of an inverted index over `storage_type` are also the values of `type`.
+bool index_encodes_type(const DataTypePtr& storage_type, const DataTypePtr& type) {
     DORIS_CHECK(storage_type != nullptr);
-    const DataTypePtr slot_type = slot_ref.data_type();
-    DORIS_CHECK(slot_type != nullptr);
+    DORIS_CHECK(type != nullptr);
     const auto non_nullable_storage_type = remove_nullable(storage_type);
     const auto storage_primitive_type = non_nullable_storage_type->get_primitive_type();
 
@@ -106,7 +107,26 @@ bool VExpr::can_evaluate_inverted_index_on_slot(const DataTypePtr& storage_type,
     // The index stores encoded values, so it stays valid exactly while the encoded values do:
     // identical value types (CHAR/VARCHAR/STRING share one encoding and compare equal), with at
     // most a widened nullable wrapper.
-    return classify_type_relation(storage_type, slot_type) <= TypeRelation::kNullableWidened;
+    return classify_type_relation(storage_type, type) <= TypeRelation::kNullableWidened;
+}
+
+// Whether the index can serve CAST(slot AS type). The cast has to give back the indexed values:
+// for `v['a'] = 'x'` in a query that also selects `v['a']`, the slot stays VARIANT and the
+// predicate reads CAST(v['a'] AS STRING), which is the stored string itself.
+bool index_encodes_cast(const DataTypePtr& storage_type, const DataTypePtr& slot_type,
+                        const DataTypePtr& type) {
+    // The slot must not have changed the values before the cast, such as a stored '05' read as INT.
+    const bool slot_keeps_values =
+            remove_nullable(slot_type)->get_primitive_type() == TYPE_VARIANT ||
+            index_encodes_type(storage_type, slot_type);
+    return slot_keeps_values && index_encodes_type(storage_type, type);
+}
+
+} // namespace
+
+bool VExpr::can_evaluate_inverted_index_on_slot(const DataTypePtr& storage_type,
+                                                const VSlotRef& slot_ref) const {
+    return index_encodes_type(storage_type, slot_ref.data_type());
 }
 
 ZoneMapFilterResult VExpr::evaluate_zonemap_filter(const ZoneMapEvalContext& ctx) const {
@@ -990,8 +1010,11 @@ Status VExpr::_evaluate_inverted_index(VExprContext* context, const FunctionBase
     auto index_context = context->get_index_context();
 
     for (const auto& child : children()) {
-        if (child->is_slot_ref()) {
-            auto* column_slot_ref = assert_cast<VSlotRef*>(child.get());
+        const bool is_cast_of_slot = child->node_type() == TExprNodeType::CAST_EXPR &&
+                                     child->get_child(0)->is_slot_ref();
+        if (is_cast_of_slot || child->is_slot_ref()) {
+            auto* column_slot_ref = assert_cast<VSlotRef*>(
+                    is_cast_of_slot ? child->get_child(0).get() : child.get());
             auto column_id = column_slot_ref->column_id();
             auto* iter = index_context->get_inverted_index_iterator(column_id);
             //column does not have inverted index
@@ -1010,7 +1033,13 @@ Status VExpr::_evaluate_inverted_index(VExprContext* context, const FunctionBase
             // A direct SlotRef already carries the FE-requested type. The expression decides
             // whether this Segment's physical inverted index can serve it: by default the
             // encodings must match; subclasses widen this for semantics-preserving cases.
-            if (!can_evaluate_inverted_index_on_slot(storage_name_type->second, *column_slot_ref)) {
+            const DataTypePtr& storage_type = storage_name_type->second;
+            const bool index_is_usable =
+                    is_cast_of_slot
+                            ? index_encodes_cast(storage_type, column_slot_ref->data_type(),
+                                                 child->data_type())
+                            : can_evaluate_inverted_index_on_slot(storage_type, *column_slot_ref);
+            if (!index_is_usable) {
                 return Status::OK();
             }
             iterators.emplace_back(iter);

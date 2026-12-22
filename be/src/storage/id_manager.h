@@ -154,7 +154,11 @@ struct FileMapping {
 
 class IdFileMap {
 public:
-    IdFileMap(uint64_t expired_timestamp) : delayed_expired_timestamp(expired_timestamp) {}
+    IdFileMap(uint64_t expired_timestamp, std::string time_zone)
+            : _time_zone(std::move(time_zone)), delayed_expired_timestamp(expired_timestamp) {}
+
+    // The time zone of the query's session.
+    const std::string& time_zone() const { return _time_zone; }
 
     std::shared_ptr<FileMapping> get_file_mapping(uint32_t id) {
         std::shared_lock lock(_mtx);
@@ -217,6 +221,7 @@ public:
     int get_max_file_scanners() const { return _max_file_scanners; }
 
 private:
+    const std::string _time_zone;
     std::shared_mutex _mtx;
     uint32_t _init_id = 0;
     std::unordered_map<std::string, uint32_t> _mapping_to_id;
@@ -245,11 +250,12 @@ public:
         _query_to_id_file_map.clear();
     }
 
-    std::shared_ptr<IdFileMap> add_id_file_map(const UniqueId& query_id, int timeout) {
+    std::shared_ptr<IdFileMap> add_id_file_map(const UniqueId& query_id, int timeout,
+                                               const std::string& time_zone) {
         std::unique_lock lock(_query_to_id_file_map_mtx);
         auto it = _query_to_id_file_map.find(query_id);
         if (it == _query_to_id_file_map.end()) {
-            auto id_file_map = std::make_shared<IdFileMap>(UnixSeconds() + timeout);
+            auto id_file_map = std::make_shared<IdFileMap>(UnixSeconds() + timeout, time_zone);
             _query_to_id_file_map[query_id] = id_file_map;
             return id_file_map;
         }

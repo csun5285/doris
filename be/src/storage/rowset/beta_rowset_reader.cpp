@@ -222,6 +222,9 @@ Status BetaRowsetReader::get_segment_iterators(RowsetReaderContext* read_context
         _read_options.io_ctx.query_read_ahead.reset();
     }
     _read_options.runtime_state = _read_context->runtime_state;
+    if (_read_context->runtime_state != nullptr) {
+        _read_options.time_zone = _read_context->runtime_state->timezone();
+    }
     _read_options.output_columns = _read_context->output_columns;
 
     if (_read_context->condition_cache_digest) {

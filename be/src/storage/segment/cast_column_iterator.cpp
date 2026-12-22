@@ -22,6 +22,7 @@
 #include "common/exception.h"
 #include "core/column/column_nullable.h"
 #include "core/data_type/data_type_nullable.h"
+#include "core/data_type/data_type_variant_v2.h"
 #include "storage/index/zone_map/zone_map_cast.h"
 #include "storage/index/zone_map/zone_map_index.h"
 
@@ -36,16 +37,28 @@ DataTypePtr read_buffer_type(const DataTypePtr& storage_type, const DataTypePtr&
     return target_type->is_nullable() ? make_nullable(storage_type) : storage_type;
 }
 
+DataTypePtr variant_type_like(const DataTypePtr& type) {
+    const DataTypePtr variant_type = std::make_shared<DataTypeVariantV2>();
+    return type->is_nullable() ? make_nullable(variant_type) : variant_type;
+}
+
 } // namespace
 
 CastColumnIterator::CastColumnIterator(ColumnIteratorUPtr inner, DataTypePtr storage_type,
-                                       DataTypePtr target_type)
+                                       DataTypePtr target_type, CastSemantics semantics,
+                                       std::string time_zone)
         : _inner(std::move(inner)),
           _storage_type(read_buffer_type(storage_type, target_type)),
           _target_type(std::move(target_type)),
-          _cast(_storage_type, _target_type),
+          _cast(semantics == CastSemantics::kVariant ? variant_type_like(_storage_type)
+                                                     : _storage_type,
+                _target_type),
+          _time_zone(std::move(time_zone)),
           _storage_column(_storage_type->create_column()) {
     DORIS_CHECK(_inner != nullptr);
+    if (semantics == CastSemantics::kVariant) {
+        _cast_to_variant.emplace(_storage_type, variant_type_like(_storage_type));
+    }
     // Schema changes and the planner only add nullability: a stored NULL has no representation in
     // a non-nullable destination. _cast_and_append() checks the values of every batch.
     DCHECK(_target_type->is_nullable() || !_storage_type->is_nullable());
@@ -54,7 +67,10 @@ CastColumnIterator::CastColumnIterator(ColumnIteratorUPtr inner, DataTypePtr sto
 }
 
 Status CastColumnIterator::init(const ColumnIteratorOptions& opts) {
-    RETURN_IF_ERROR(_cast.open());
+    if (_cast_to_variant.has_value()) {
+        RETURN_IF_ERROR(_cast_to_variant->open(_time_zone));
+    }
+    RETURN_IF_ERROR(_cast.open(_time_zone));
     return _inner->init(opts);
 }
 
@@ -91,8 +107,12 @@ void CastColumnIterator::finalize_lazy_phase(MutableColumnPtr& /*dst*/) {
 }
 
 Status CastColumnIterator::_cast_and_append(MutableColumnPtr& dst, bool* has_null) {
+    ColumnPtr source = _storage_column->get_ptr();
+    if (_cast_to_variant.has_value()) {
+        RETURN_IF_ERROR(_cast_to_variant->execute(source, &source));
+    }
     ColumnPtr casted;
-    RETURN_IF_ERROR(_cast.execute(_storage_column->get_ptr(), &casted));
+    RETURN_IF_ERROR(_cast.execute(source, &casted));
     // Scan output can be forced nullable independently of TabletColumn (for example by an outer
     // join). Preserve that caller-owned wrapper even when the logical cast target is non-nullable.
     if (is_column_nullable(*dst) && !is_column_nullable(*casted)) {

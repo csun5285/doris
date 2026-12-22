@@ -35,7 +35,7 @@ PreparedCast::PreparedCast(DataTypePtr from_type, DataTypePtr to_type)
 
 PreparedCast::~PreparedCast() = default;
 
-Status PreparedCast::open() {
+Status PreparedCast::open(const std::string& time_zone) {
     const ColumnsWithTypeAndName arguments {{nullptr, _from_type, ""},
                                             {nullptr, _to_type, _to_type->get_name()}};
     _function = SimpleFunctionFactory::instance().get_function("CAST", arguments, _to_type);
@@ -44,6 +44,7 @@ Status PreparedCast::open() {
                                      _to_type->get_name());
     }
     _state = RuntimeState::create_unique();
+    _state->set_timezone(time_zone);
     _context = FunctionContext::create_context(_state.get(), {}, {});
     // A string becomes a JSONB string value as it is instead of being parsed as a JSON document,
     // and the other way around.

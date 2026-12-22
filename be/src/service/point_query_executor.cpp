@@ -662,6 +662,7 @@ Status PointQueryExecutor::_lookup_row_data() {
                             index >= 0 ? tablet_schema->column(index) : column_awaiting_a_load;
                     StorageReadOptions storage_read_options(_read_stats);
                     storage_read_options.io_ctx = io_ctx;
+                    storage_read_options.time_zone = _reusable->runtime_state()->timezone();
                     // A point lookup bypasses TabletReader, so supply the rowset context here. For
                     // example, reading __DORIS_VERSION_COL__ from rowset [7-7] must return 7
                     // instead of its on-disk placeholder 0.

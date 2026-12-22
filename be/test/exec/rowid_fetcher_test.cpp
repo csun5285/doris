@@ -428,7 +428,7 @@ TEST_F(RowIdStorageReaderTest, RpcHelperReportsThrownExceptionOnThreadPoolPath) 
     request.mutable_query_id()->set_hi(68610);
     request.mutable_query_id()->set_lo(1);
     request.set_wg_id(1);
-    auto id_file_map = id_manager.add_id_file_map(request.query_id(), 1024);
+    auto id_file_map = id_manager.add_id_file_map(request.query_id(), 1024, "UTC");
     const uint32_t file_id = id_file_map->get_file_mapping_id(
             std::make_shared<FileMapping>(/*tablet_id=*/1, RowsetId(), /*segment_id=*/0));
 
@@ -485,7 +485,7 @@ protected:
         ExecEnv::GetInstance()->set_id_manager(&_id_manager);
         _request.mutable_query_id()->set_hi(37);
         _request.mutable_query_id()->set_lo(1);
-        _id_file_map = _id_manager.add_id_file_map(_request.query_id(), 1024);
+        _id_file_map = _id_manager.add_id_file_map(_request.query_id(), 1024, "UTC");
         _internal_file_id = _id_file_map->get_file_mapping_id(
                 std::make_shared<FileMapping>(/*tablet_id=*/1, RowsetId(), /*segment_id=*/0));
         _block_desc = _request.add_request_block_descs();
