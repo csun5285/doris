@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <set>
 #include <utility>
 
@@ -45,7 +46,6 @@
 #include "core/field.h"
 #include "core/string_ref.h"
 #include "cpp/sync_point.h"
-#include "exec/common/variant_util.h"
 #include "exprs/expr_zonemap_filter.h"
 #include "exprs/vexpr_context.h"
 #include "io/cache/block_file_cache.h"
@@ -62,6 +62,7 @@
 #include "storage/index/indexed_column_reader.h"
 #include "storage/index/primary_key_index.h"
 #include "storage/index/short_key_index.h"
+#include "storage/index/zone_map/zone_map_cast.h"
 #include "storage/index/zone_map/zonemap_eval_context.h"
 #include "storage/iterator/vgeneric_iterators.h"
 #include "storage/iterators.h"
@@ -72,7 +73,6 @@
 #include "storage/rowset/rowset_reader_context.h"
 #include "storage/schema.h"
 #include "storage/segment/cast_column_iterator.h"
-#include "storage/segment/cast_column_reader.h"
 #include "storage/segment/column_meta_accessor.h"
 #include "storage/segment/column_reader.h"
 #include "storage/segment/column_reader_cache.h"
@@ -93,6 +93,25 @@
 namespace doris::segment_v2 {
 
 namespace {
+
+// Read the segment zone map of `column` in terms of `read_type`, the type its predicates are bound
+// to. `zone_map` stays empty when the column has none or when it cannot be restated in that type.
+Status read_segment_zone_map(Segment* segment, const ColumnReader& reader,
+                             const TabletColumn& column, const DataTypePtr& read_type,
+                             const StorageReadOptions& read_options,
+                             std::optional<ZoneMap>* zone_map) {
+    if (!reader.has_zone_map()) {
+        return Status::OK();
+    }
+    const DataTypePtr storage_type =
+            DORIS_TRY(segment->get_data_type_of(column, read_type, read_options));
+    if (!can_cast_zone_map(storage_type, read_type)) {
+        return Status::OK();
+    }
+    RETURN_IF_ERROR(reader.get_segment_zone_map(&zone_map->emplace()));
+    cast_zone_map(storage_type, read_type, &zone_map->value());
+    return Status::OK();
+}
 
 Status build_segment_zonemap_context(Segment* segment, const ReadSchema& schema,
                                      const StorageReadOptions& read_options,
@@ -118,12 +137,9 @@ Status build_segment_zonemap_context(Segment* segment, const ReadSchema& schema,
         DORIS_CHECK_LT(ordinal, schema.num_block_columns());
         const auto* tablet_column = schema.column(ordinal);
         DORIS_CHECK(tablet_column != nullptr);
-        DataTypePtr target_type = schema.data_type(ordinal);
-        DataTypePtr storage_type =
-                segment->get_data_type_of(*tablet_column, target_type, read_options);
-        DORIS_CHECK(storage_type != nullptr);
+        const DataTypePtr read_type = schema.data_type(ordinal);
         ZoneMapEvalContext::SlotZoneMap slot_zone_map;
-        slot_zone_map.data_type = target_type;
+        slot_zone_map.data_type = read_type;
         std::shared_ptr<ColumnReader> reader;
         Status st = segment->get_column_reader_for_pruning(*tablet_column, read_options, &reader);
         if (st.is<ErrorCode::NOT_FOUND>()) {
@@ -134,18 +150,11 @@ Status build_segment_zonemap_context(Segment* segment, const ReadSchema& schema,
         }
         RETURN_IF_ERROR(st);
         DORIS_CHECK(reader != nullptr);
-        if (!storage_type->equals(*target_type)) {
-            if (!CastColumnReader::can_cast_zone_map(storage_type, target_type)) {
-                ctx->slots.emplace(slot_index, std::move(slot_zone_map));
-                continue;
-            }
-            reader = std::make_shared<CastColumnReader>(reader, std::move(storage_type),
-                                                        std::move(target_type));
-        }
-        if (reader->has_zone_map()) {
-            ZoneMap zone_map;
-            RETURN_IF_ERROR(reader->get_segment_zone_map(&zone_map));
-            slot_zone_map.zone_map = std::make_shared<ZoneMap>(std::move(zone_map));
+        std::optional<ZoneMap> zone_map;
+        RETURN_IF_ERROR(read_segment_zone_map(segment, *reader, *tablet_column, read_type,
+                                              read_options, &zone_map));
+        if (zone_map.has_value()) {
+            slot_zone_map.zone_map = std::make_shared<ZoneMap>(std::move(*zone_map));
         }
         ctx->slots.emplace(slot_index, std::move(slot_zone_map));
     }
@@ -209,7 +218,9 @@ Status segment_zone_maps_can_answer_agg(Segment* segment, const ReadSchema& sche
     return Status::OK();
 }
 
-void fill_missing_decimal_precision(const TabletColumn& column, ColumnMetaPB* meta) {
+// The type parameters are part of the type: without them a DATETIMEV2(3) column reads as
+// DATETIMEV2(0), which is a different type than the one the tablet schema asks for.
+void fill_missing_type_parameters(const TabletColumn& column, ColumnMetaPB* meta) {
     auto meta_type = static_cast<FieldType>(meta->type());
     if (meta_type != column.type()) {
         return;
@@ -219,6 +230,8 @@ void fill_missing_decimal_precision(const TabletColumn& column, ColumnMetaPB* me
         if ((!meta->has_precision() || meta->precision() <= 0) && column.precision() > 0) {
             meta->set_precision(column.precision());
         }
+    }
+    if (field_is_decimal_type(meta_type) || meta_type == FieldType::OLAP_FIELD_TYPE_DATETIMEV2) {
         if ((!meta->has_frac() || meta->frac() < 0) && column.frac() >= 0) {
             meta->set_frac(column.frac());
         }
@@ -229,12 +242,12 @@ void fill_missing_decimal_precision(const TabletColumn& column, ColumnMetaPB* me
     int child_count =
             std::min(meta->children_columns_size(), static_cast<int>(column.get_subtype_count()));
     for (int i = 0; i < child_count; ++i) {
-        fill_missing_decimal_precision(column.get_sub_column(i), meta->mutable_children_columns(i));
+        fill_missing_type_parameters(column.get_sub_column(i), meta->mutable_children_columns(i));
     }
 }
 
-void fill_missing_decimal_precision_from_schema(const TabletSchemaSPtr& tablet_schema,
-                                                ColumnMetaPB* meta) {
+void fill_missing_type_parameters_from_schema(const TabletSchemaSPtr& tablet_schema,
+                                              ColumnMetaPB* meta) {
     if (!meta->has_unique_id()) {
         return;
     }
@@ -242,13 +255,13 @@ void fill_missing_decimal_precision_from_schema(const TabletSchemaSPtr& tablet_s
     if (col_idx < 0) {
         return;
     }
-    fill_missing_decimal_precision(tablet_schema->column(col_idx), meta);
+    fill_missing_type_parameters(tablet_schema->column(col_idx), meta);
 }
 
-void fill_footer_missing_decimal_precision(const TabletSchemaSPtr& tablet_schema,
-                                           SegmentFooterPB* footer) {
+void fill_footer_missing_type_parameters(const TabletSchemaSPtr& tablet_schema,
+                                         SegmentFooterPB* footer) {
     for (int i = 0; i < footer->columns_size(); ++i) {
-        fill_missing_decimal_precision_from_schema(tablet_schema, footer->mutable_columns(i));
+        fill_missing_type_parameters_from_schema(tablet_schema, footer->mutable_columns(i));
     }
 }
 
@@ -263,11 +276,16 @@ io::IOContext create_index_io_context(const io::IOContext* source, OlapReaderSta
     return io_ctx;
 }
 
+// Whether `col` is a system column whose value every row of this read takes from the read options.
+// The segment then holds only a placeholder, or nothing at all.
 bool is_read_time_constant_column(const TabletColumn& col, const StorageReadOptions& read_options) {
     if (col.name() == VERSION_COL) {
         return read_options.version.first == read_options.version.second;
     }
     if (col.name() == CHANGELOG_TSO_COL || col.name() == COMMIT_TSO_COL) {
+        // Version [0-0] identifies a pre-publish physical read, such as segment compaction while a
+        // RowsetWriter is still open. Its TSO is intentionally [-1--1], so preserve the on-disk
+        // COMMIT_TSO_COL=0 or CHANGELOG_TSO_COL=NULL placeholder instead of synthesizing a value.
         if (read_options.version == Version(0, 0) && read_options.commit_tso.start_tso() == -1 &&
             read_options.commit_tso.end_tso() == -1) {
             return false;
@@ -293,6 +311,17 @@ bool may_need_storage_cast(const DataTypePtr& type) {
            is_string_type(primitive) || is_date_or_datetime(primitive) ||
            is_date_v2_or_datetime_v2(primitive) || is_timestamptz_type(primitive) ||
            is_ip(primitive);
+}
+
+// The type the iterator of `reader` decodes for an ordinary column that is read as `read_type`.
+DataTypePtr storage_type_of_reader(const ColumnReader& reader, const DataTypePtr& read_type) {
+    if (dynamic_cast<const ConstantColumnReader*>(&reader) != nullptr ||
+        !may_need_storage_cast(read_type)) {
+        // A schema default or read-time constant is not decoded at all, and struct/map iterators
+        // produce the requested (possibly pruned) type themselves.
+        return read_type;
+    }
+    return reader.get_vec_data_type();
 }
 
 } // namespace
@@ -499,22 +528,13 @@ Status Segment::new_iterator(ReadSchemaSPtr schema, const StorageReadOptions& re
                  col.name() == COMMIT_TSO_COL);
         const bool can_drop_predicate = !is_read_time_constant &&
                                         read_options.io_ctx.reader_type == ReaderType::READER_QUERY;
-        DataTypePtr target_type = schema->data_type(column_id);
-        DataTypePtr storage_type = get_data_type_of(col, target_type, read_options);
-        if (!storage_type->equals(*target_type)) {
-            if (!CastColumnReader::can_cast_zone_map(storage_type, target_type)) {
-                continue;
-            }
-            reader = std::make_shared<CastColumnReader>(reader, std::move(storage_type),
-                                                        std::move(target_type));
-        }
-        if (!reader->has_zone_map()) {
+        std::optional<ZoneMap> zone_map;
+        RETURN_IF_ERROR(read_segment_zone_map(this, *reader, col, schema->data_type(column_id),
+                                              read_options, &zone_map));
+        if (!zone_map.has_value()) {
             continue;
         }
-
-        ZoneMap zone_map;
-        RETURN_IF_ERROR(reader->get_segment_zone_map(&zone_map));
-        if (col_predicates->evaluate_zonemap_filter(zone_map) == ZoneMapFilterResult::kNoMatch) {
+        if (col_predicates->evaluate_zonemap_filter(*zone_map) == ZoneMapFilterResult::kNoMatch) {
             // any condition not satisfied, return.
             *iter = std::make_unique<EmptySegmentIterator>(*schema);
             read_options.stats->filtered_segment_number++;
@@ -526,7 +546,7 @@ Status Segment::new_iterator(ReadSchemaSPtr schema, const StorageReadOptions& re
         if (can_drop_predicate) {
             for (const auto& predicate : read_options.column_predicates) {
                 if (predicate->column_id() == column_id &&
-                    predicate->evaluate_zonemap_filter(zone_map) ==
+                    predicate->evaluate_zonemap_filter(*zone_map) ==
                             ZoneMapFilterResult::kAllMatch) {
                     always_true_predicates.insert(predicate.get());
                 }
@@ -574,11 +594,11 @@ Status Segment::new_iterator(ReadSchemaSPtr schema, const StorageReadOptions& re
         // already carries the requested wrapper.
         for (size_t ordinal = 0; ordinal < schema->num_block_columns(); ++ordinal) {
             const TabletColumn* column = schema->column(ordinal);
-            DataTypePtr target_type = schema->data_type(ordinal);
-            DataTypePtr storage_type = get_data_type_of(*column, target_type, read_options);
-            if (column->is_extracted_column() ||
-                (storage_type != nullptr && classify_type_relation(storage_type, target_type) >
-                                                    TypeRelation::kNullableWidened)) {
+            const DataTypePtr target_type = schema->data_type(ordinal);
+            const DataTypePtr storage_type =
+                    DORIS_TRY(get_data_type_of(*column, target_type, read_options));
+            if (column->is_extracted_column() || classify_type_relation(storage_type, target_type) >
+                                                         TypeRelation::kNullableWidened) {
                 use_statistics_iterator = false;
                 break;
             }
@@ -799,10 +819,9 @@ Status Segment::_parse_footer(std::shared_ptr<SegmentFooterPB>& footer, OlapRead
                 _file_reader->path().native(), file_size,
                 file_cache_key_str(_file_reader->path().native()));
     }
-    // Segments written before #26572 do not persist decimal precision/frac in
-    // ColumnMetaPB, so recover the logical p/s from TabletSchema before
-    // ColumnReader builds DataTypeDecimal.
-    fill_footer_missing_decimal_precision(_tablet_schema, footer.get());
+    // Segments written before #26572 do not persist precision/frac in ColumnMetaPB, so recover
+    // them from TabletSchema before ColumnReader builds the decimal or DATETIMEV2 data type.
+    fill_footer_missing_type_parameters(_tablet_schema, footer.get());
 
     VLOG_DEBUG << fmt::format("Loading segment footer from {} finished",
                               _file_reader->path().native());
@@ -911,9 +930,9 @@ Status Segment::healthy_status() {
     }
 }
 
-// Return the source type materialized by this Segment before CastColumnIterator.
-DataTypePtr Segment::get_data_type_of(const TabletColumn& read_column, const DataTypePtr& read_type,
-                                      const StorageReadOptions& read_options) {
+Result<DataTypePtr> Segment::get_data_type_of(const TabletColumn& read_column,
+                                              const DataTypePtr& read_type,
+                                              const StorageReadOptions& read_options) {
     DORIS_CHECK(read_options.stats != nullptr);
     const PathInDataPtr path = read_column.path_info_ptr();
 
@@ -925,15 +944,15 @@ DataTypePtr Segment::get_data_type_of(const TabletColumn& read_column, const Dat
             // use their declared schema types when materializing the root's NULL/default value.
             return DataTypeFactory::instance().create_data_type(read_column);
         }
-        THROW_IF_ERROR(st);
+        RETURN_IF_ERROR_RESULT(st);
         DORIS_CHECK(variant_reader != nullptr);
 
         // Use the same plan as data reads. For example, a typed `v.age` returns INT, while
         // `v.extra` stored in the sparse binary column returns VARIANT so the caller allocates the
         // right column.
         DataTypePtr type;
-        THROW_IF_ERROR(variant_reader->infer_data_type_for_path(&type, read_column, read_options,
-                                                                _column_reader_cache.get()));
+        RETURN_IF_ERROR_RESULT(variant_reader->infer_data_type_for_path(
+                &type, read_column, read_options, _column_reader_cache.get()));
         DORIS_CHECK(type != nullptr)
                 << "variant read plan did not set a type for path " << path->get_path()
                 << ", parent_uid=" << read_column.parent_unique_id();
@@ -953,26 +972,21 @@ DataTypePtr Segment::get_data_type_of(const TabletColumn& read_column, const Dat
     if (unique_id < 0 || is_read_time_constant_column(read_column, read_options)) {
         return read_type;
     }
-    THROW_IF_ERROR(_create_column_meta_once(read_options.stats, &read_options.io_ctx));
+    RETURN_IF_ERROR_RESULT(_create_column_meta_once(read_options.stats, &read_options.io_ctx));
     if (!_column_meta_accessor->has_column_uid(unique_id)) {
         return read_type;
     }
 
-    std::shared_ptr<ColumnReader> scalar_reader;
-    THROW_IF_ERROR(_column_reader_cache->get_column_reader(
-            unique_id, &scalar_reader, read_options.stats, &read_options.io_ctx));
-    DORIS_CHECK(scalar_reader != nullptr);
-    return scalar_reader->get_vec_data_type();
-}
-
-DataTypePtr Segment::get_data_type_of(const TabletColumn& column,
-                                      const StorageReadOptions& read_options) {
-    return get_data_type_of(column, column.get_vec_type(), read_options);
+    std::shared_ptr<ColumnReader> reader;
+    RETURN_IF_ERROR_RESULT(_column_reader_cache->get_column_reader(
+            unique_id, &reader, read_options.stats, &read_options.io_ctx));
+    DORIS_CHECK(reader != nullptr);
+    return storage_type_of_reader(*reader, read_type);
 }
 
 bool Segment::can_apply_predicate_safely(int ordinal, const ReadSchema& schema,
                                          const StorageReadOptions& read_options,
-                                         DataTypePtr storage_column_type) {
+                                         const DataTypePtr& storage_column_type) {
     const TabletColumn* col = schema.column(ordinal);
     DCHECK(col != nullptr) << "Column not found in schema for ordinal=" << ordinal;
     if (is_read_time_constant_column(*col, read_options)) {
@@ -980,15 +994,10 @@ bool Segment::can_apply_predicate_safely(int ordinal, const ReadSchema& schema,
         // than the value supplied at read time.
         return false;
     }
-    const DataTypePtr& requested_type = schema.data_type(ordinal);
-    if (storage_column_type == nullptr) {
-        storage_column_type = get_data_type_of(*col, requested_type, read_options);
-    }
     DORIS_CHECK(storage_column_type != nullptr);
-    // A nullability-widened read still routes the data through CastColumnIterator, but that cast
-    // only adds a null map; the encoded values are identical, so value-level indexes remain
+    // An added nullable wrapper leaves the encoded values identical, so value-level indexes remain
     // usable. Any value-level difference disables them.
-    return classify_type_relation(storage_column_type, requested_type) <=
+    return classify_type_relation(storage_column_type, schema.data_type(ordinal)) <=
            TypeRelation::kNullableWidened;
 }
 
@@ -1098,12 +1107,10 @@ Status Segment::new_column_iterator(
     // Initialize the reader through the read-semantic entry. A physically missing column still
     // uses its schema default, including hidden columns added by a later schema change.
     std::shared_ptr<ColumnReader> reader;
-    std::shared_ptr<ColumnReader> leaf_column_reader;
-    DataTypePtr expected_type = tablet_column.get_vec_type();
-    DataTypePtr storage_type = get_data_type_of(tablet_column, expected_type, *opt);
-    DORIS_CHECK(storage_type != nullptr);
     RETURN_IF_ERROR(_get_column_reader_for_read(tablet_column, *opt, &reader));
     DCHECK(reader != nullptr);
+    DataTypePtr expected_type = tablet_column.get_vec_type();
+    DataTypePtr storage_type;
     // The concrete reader matters here, not only its meta type. For example, an old segment
     // predating `ADD COLUMN v VARIANT` gets a VARIANT-typed ConstantColumnReader and must emit
     // NULL instead of being cast to VariantColumnReader.
@@ -1121,10 +1128,10 @@ Status Segment::new_column_iterator(
         }
         RETURN_IF_ERROR(variant_reader->new_iterator(iter, &tablet_column, opt,
                                                      _column_reader_cache.get(),
-                                                     sparse_column_cache_ptr, &leaf_column_reader));
+                                                     sparse_column_cache_ptr, &storage_type));
     } else {
         RETURN_IF_ERROR(reader->new_iterator(iter, &tablet_column, opt));
-        leaf_column_reader = reader;
+        storage_type = storage_type_of_reader(*reader, expected_type);
         if (opt->all_access_paths.contains(unique_id) ||
             opt->predicate_access_paths.contains(unique_id)) {
             const auto& all_access_paths = opt->all_access_paths.contains(unique_id)
@@ -1160,19 +1167,14 @@ Status Segment::new_column_iterator(
         *column_raw_data_bytes = tablet_column.unique_id() >= 0 ? reader->raw_data_bytes() : 0;
     }
 
-    // A column iterator always materializes the type requested by tablet_column. Keep physical
-    // decoding in the inner iterator and add the cast at this boundary when the segment type is
-    // different.
-    if (!storage_type->equals(*expected_type)) {
-        std::shared_ptr<CastColumnReader> zone_map_reader;
-        if (leaf_column_reader != nullptr &&
-            CastColumnReader::can_cast_zone_map(storage_type, expected_type)) {
-            zone_map_reader = std::make_shared<CastColumnReader>(std::move(leaf_column_reader),
-                                                                 storage_type, expected_type);
-        }
-        *iter = std::make_unique<segment_v2::CastColumnIterator>(
-                std::move(*iter), std::move(storage_type), std::move(expected_type),
-                std::move(zone_map_reader));
+    // A column iterator always materializes the type requested by tablet_column. Physical
+    // iterators do so themselves when the types are equal or when only a nullable wrapper was
+    // added: for `ALTER TABLE t MODIFY COLUMN c INT NULL` on a NOT NULL column, they fill the null
+    // map of old segments with zeros, and bloom filters, dictionaries and the `c.NULL` access path
+    // keep working. Stored values that differ from the requested type are cast at this boundary.
+    if (classify_type_relation(storage_type, expected_type) > TypeRelation::kNullableWidened) {
+        *iter = std::make_unique<CastColumnIterator>(std::move(*iter), std::move(storage_type),
+                                                     std::move(expected_type));
     }
     return Status::OK();
 }
@@ -1195,10 +1197,11 @@ Status Segment::_get_column_reader_for_read(const TabletColumn& col,
     RETURN_IF_ERROR(_create_column_meta_once(read_options.stats, &read_options.io_ctx));
     SCOPED_RAW_TIMER(&read_options.stats->segment_create_column_readers_timer_ns);
 
+    const bool is_read_time_constant = is_read_time_constant_column(col, read_options);
     if (col.name() == VERSION_COL) {
         // A singleton rowset exposes its rowset version for every row. Segment writers store a
         // placeholder because the publish version is not known when the segment is written.
-        if (read_options.version.first == read_options.version.second) {
+        if (is_read_time_constant) {
             *column_reader = std::make_shared<ConstantColumnReader>(
                     Field::create_field<TYPE_BIGINT>(read_options.version.second), col.type());
             return Status::OK();
@@ -1212,19 +1215,9 @@ Status Segment::_get_column_reader_for_read(const TabletColumn& col,
     }
 
     if (col.name() == CHANGELOG_TSO_COL || col.name() == COMMIT_TSO_COL) {
-        const int64_t start_tso = read_options.commit_tso.start_tso();
-        const int64_t end_tso = read_options.commit_tso.end_tso();
-        // Version [0-0] identifies a pre-publish physical read, such as segment compaction while a
-        // RowsetWriter is still open. Its TSO is intentionally [-1--1], so preserve the on-disk
-        // COMMIT_TSO_COL=0 or CHANGELOG_TSO_COL=NULL placeholder instead of synthesizing a value.
-        if (read_options.version == Version(0, 0) && start_tso == -1 && end_tso == -1) {
-            if (!_column_meta_accessor->has_column_uid(col_uid)) {
-                return Status::InternalError("could not find {} column", col.name());
-            }
-            return _column_reader_cache->get_column_reader(
-                    col_uid, column_reader, read_options.stats, &read_options.io_ctx);
-        }
-        if (read_options.version.first == read_options.version.second) {
+        if (is_read_time_constant) {
+            const int64_t start_tso = read_options.commit_tso.start_tso();
+            const int64_t end_tso = read_options.commit_tso.end_tso();
             // A singleton needs its publish TSO to replace the on-disk NULL/0 placeholder.
             // Range rowsets already contain materialized TSOs: compacting the initial empty
             // [0-1] rowset with [2-2] and [3-3] can leave a valid output with TSO range [-1, T3].
@@ -1605,7 +1598,7 @@ Status Segment::seek_and_read_by_rowid(const TabletColumn& read_column, SlotDesc
                 _create_column_meta_once(storage_read_options.stats, &storage_read_options.io_ctx));
 
         // Build the sub-column with its declared narrowed scalar or VARIANT type.
-        TabletColumn column = TabletColumn::create_materialized_variant_column(read_column, *slot);
+        TabletColumn column = ReadSchema::variant_subcolumn_from_slot(read_column, *slot);
 
         if (iterator_hint == nullptr) {
             RETURN_IF_ERROR(new_column_iterator(column, &iterator_hint, &storage_read_options));

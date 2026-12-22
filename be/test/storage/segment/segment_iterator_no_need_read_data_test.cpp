@@ -63,8 +63,8 @@ TEST(SegmentIteratorNoNeedReadDataTest, extracted_variant_count_on_index) {
     const SlotDescriptor* slot_descriptor = descriptor_table->get_slot_descriptor(0);
     ASSERT_NE(slot_descriptor, nullptr);
 
-    TabletColumn subcol = TabletColumn::create_materialized_variant_column(
-            tablet_schema->column_by_uid(1), *slot_descriptor);
+    TabletColumn subcol = ReadSchema::variant_subcolumn_from_slot(tablet_schema->column_by_uid(1),
+                                                                  *slot_descriptor);
     EXPECT_EQ(subcol.type(), FieldType::OLAP_FIELD_TYPE_INT);
     EXPECT_TRUE(subcol.is_nullable());
     EXPECT_EQ(subcol.get_vec_type()->get_primitive_type(), TYPE_INT);

@@ -219,7 +219,7 @@ public:
 
     void disable_index_meta_cache() { _use_index_page_cache = false; }
 
-    DataTypePtr get_vec_data_type() { return _data_type; }
+    DataTypePtr get_vec_data_type() const { return _data_type; }
 
     virtual FieldType get_meta_type() { return _meta_type; }
 

@@ -599,7 +599,7 @@ Status OlapScanner::_init_variant_columns() {
             continue;
         }
         const TabletColumn& root = tablet_schema->column_by_uid(slot->col_unique_id());
-        TabletColumn subcolumn = TabletColumn::create_materialized_variant_column(root, *slot);
+        TabletColumn subcolumn = ReadSchema::variant_subcolumn_from_slot(root, *slot);
         const int32_t index = tablet_schema->field_index(*subcolumn.path_info_ptr());
         if (index < 0) {
             tablet_schema->append_column(subcolumn, TabletSchema::ColumnType::VARIANT);
@@ -633,7 +633,7 @@ Status OlapScanner::_init_read_schema() {
     expected_types.reserve(_output_tuple_desc->slots().size());
     for (uint32_t ordinal = 0; auto* slot : _output_tuple_desc->slots()) {
         auto& tablet_schema = _tablet_reader_params.tablet_schema;
-        int32_t index = tablet_schema->field_index(*slot);
+        int32_t index = ReadSchema::tablet_column_index(*tablet_schema, *slot);
 
         if (index < 0) {
             return Status::InternalError(

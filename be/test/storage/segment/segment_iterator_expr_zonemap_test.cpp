@@ -677,7 +677,9 @@ TEST_F(SegmentIteratorExprZonemapTest, GetDataTypeOfUsesOrdinaryPhysicalColumnMe
     // get_data_type_of reports what the segment actually stores, not what the schema asks for.
     TabletColumn widened_column = _tablet_schema->column(0);
     widened_column.set_type(FieldType::OLAP_FIELD_TYPE_BIGINT);
-    const DataTypePtr physical_type = segment->get_data_type_of(widened_column, read_options);
+    const DataTypePtr physical_type =
+            segment->get_data_type_of(widened_column, widened_column.get_vec_type(), read_options)
+                    .value();
     ASSERT_NE(physical_type, nullptr);
     EXPECT_EQ(physical_type->get_primitive_type(), PrimitiveType::TYPE_INT);
     EXPECT_EQ(widened_column.get_vec_type()->get_primitive_type(), PrimitiveType::TYPE_BIGINT);
@@ -690,17 +692,20 @@ TEST_F(SegmentIteratorExprZonemapTest, GetDataTypeOfUsesOrdinaryPhysicalColumnMe
             segment->new_column_iterator(widened_column, &rejected_iterator, &read_options).ok());
 
     // The nullable wrapper is not part of FieldType, so a not-null segment read through a
-    // nullable schema is legal and goes through CastColumnIterator.
+    // nullable schema is legal. The physical iterator adds the null map itself, without a cast.
     TabletColumn requested_column = _tablet_schema->column(0);
     requested_column.set_is_nullable(true);
-    const DataTypePtr storage_type = segment->get_data_type_of(requested_column, read_options);
+    const DataTypePtr storage_type =
+            segment->get_data_type_of(requested_column, requested_column.get_vec_type(),
+                                      read_options)
+                    .value();
     ASSERT_NE(storage_type, nullptr);
     EXPECT_FALSE(storage_type->is_nullable());
     EXPECT_TRUE(requested_column.get_vec_type()->is_nullable());
 
     ColumnIteratorUPtr iterator;
     ASSERT_TRUE(segment->new_column_iterator(requested_column, &iterator, &read_options).ok());
-    ASSERT_NE(dynamic_cast<CastColumnIterator*>(iterator.get()), nullptr);
+    ASSERT_EQ(dynamic_cast<CastColumnIterator*>(iterator.get()), nullptr);
     auto file_reader = segment->file_reader();
     ColumnIteratorOptions iterator_options;
     iterator_options.stats = &_stats;
@@ -722,8 +727,7 @@ TEST_F(SegmentIteratorExprZonemapTest, GetDataTypeOfUsesOrdinaryPhysicalColumnMe
     EXPECT_EQ(nested_int_values->get_element(1), 1);
     EXPECT_EQ(nested_int_values->get_element(2), 2);
 
-    // A caller may also supply a non-nullable destination. The segment stores no NULL, so the
-    // added wrapper is stripped again instead of losing rows.
+    // A caller may also supply a non-nullable destination, since the segment stores no NULL.
     ASSERT_TRUE(iterator->seek_to_ordinal(0).ok());
     MutableColumnPtr values = ColumnVector<TYPE_INT>::create();
     rows = 3;
@@ -737,7 +741,9 @@ TEST_F(SegmentIteratorExprZonemapTest, GetDataTypeOfUsesOrdinaryPhysicalColumnMe
     TabletColumn missing_column = widened_column;
     missing_column.set_unique_id(9999);
     missing_column.set_default_value("7");
-    const DataTypePtr default_type = segment->get_data_type_of(missing_column, read_options);
+    const DataTypePtr default_type =
+            segment->get_data_type_of(missing_column, missing_column.get_vec_type(), read_options)
+                    .value();
     ASSERT_NE(default_type, nullptr);
     EXPECT_EQ(default_type->get_primitive_type(), PrimitiveType::TYPE_BIGINT);
 }
@@ -1227,7 +1233,7 @@ TEST_F(SegmentIteratorExprZonemapTest, MissingVariantSeparatesValueAndPhysicalRe
     added_path.set_path_info(PathInData("v.a"));
     auto declared_path_type = added_path.get_vec_type();
     auto storage_path_type =
-            segment->get_data_type_of(added_path, declared_path_type, read_options);
+            segment->get_data_type_of(added_path, declared_path_type, read_options).value();
     ASSERT_TRUE(storage_path_type->equals(*declared_path_type));
 
     MutableColumnPtr value_column;

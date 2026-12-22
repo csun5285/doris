@@ -19,29 +19,29 @@
 
 #include <cstddef>
 #include <map>
-#include <memory>
 #include <vector>
 
 #include "common/status.h"
 #include "core/data_type/data_type.h"
+#include "exec/common/prepared_cast.h"
 #include "storage/segment/column_reader.h"
 
 namespace doris::segment_v2 {
 
-class CastColumnReader;
-
-// A decorating ColumnIterator that reads data in the on-disk (storage) type through the
-// wrapped inner iterator, then casts every batch to the type requested from Segment. It is used
-// whenever the materialized storage type (inferred from the segment footer, see
-// Segment::get_data_type_of) differs from the requested TabletColumn type.
+// Materializes a column as the type a query reads it as, `target_type`, when the segment stores
+// other values, `storage_type`. The inner iterator does all physical work; this one casts each
+// batch it returns.
 //
-// Row data materialization (next_batch / read_by_rowids) is cast. ZoneMap pruning is available
-// only when a CastColumnReader can build a conservative target-typed ZoneMap. Other physical
-// indexes remain disabled for a type mismatch.
+// A column that only gained a nullable wrapper is not wrapped: physical iterators fill a nullable
+// destination from not-null data themselves, which keeps the capabilities below.
+//
+// The base class defaults stand for what a cast cannot forward. Bloom filters and dictionaries
+// describe storage values, so a predicate on the target type cannot use them, and the output is
+// never dictionary encoded whatever the inner encoding is. Access paths are applied to the inner
+// iterator before it is wrapped.
 class CastColumnIterator final : public ColumnIterator {
 public:
-    CastColumnIterator(ColumnIteratorUPtr inner, DataTypePtr storage_type, DataTypePtr target_type,
-                       std::shared_ptr<CastColumnReader> zone_map_reader = nullptr);
+    CastColumnIterator(ColumnIteratorUPtr inner, DataTypePtr storage_type, DataTypePtr target_type);
 
     Status init(const ColumnIteratorOptions& opts) override;
 
@@ -49,33 +49,14 @@ public:
 
     Status next_batch(size_t* n, MutableColumnPtr& dst, bool* has_null) override;
 
-    Status next_batch_of_zone_map(size_t* n, MutableColumnPtr& dst) override;
-
     Status read_by_rowids(const rowid_t* rowids, size_t count, MutableColumnPtr& dst) override;
 
     ordinal_t get_current_ordinal() const override { return _inner->get_current_ordinal(); }
 
+    // Zone maps are restated in the target type. A pair that does not allow it reports no pages.
     Status get_page_zone_map_count(size_t* count) override;
 
     Status get_page_zone_map(size_t page_index, RowRange* rows, ZoneMap* zone_map) override;
-
-    Status get_row_ranges_by_bloom_filter(const AndBlockColumnPredicate* /*col_predicates*/,
-                                          RowRanges* /*row_ranges*/) override {
-        return Status::OK();
-    }
-
-    Status get_row_ranges_by_dict(const AndBlockColumnPredicate* /*col_predicates*/,
-                                  RowRanges* /*row_ranges*/) override {
-        return Status::OK();
-    }
-
-    // The cast output is always a freshly materialized column, never dictionary-encoded,
-    // regardless of how the inner (storage) column is encoded. Reporting dict encoding here
-    // would make the predicate layer treat the materialized target-type column as dict codes.
-    bool is_all_dict_encoding() const override { return false; }
-
-    Status set_access_paths(const TColumnAccessPaths& all_access_paths,
-                            const TColumnAccessPaths& predicate_access_paths) override;
 
     void set_read_requirement(ReadRequirement requirement) override {
         _inner->set_read_requirement(requirement);
@@ -87,26 +68,28 @@ public:
         ColumnIterator::set_read_requirement_self(_inner->read_requirement());
     }
 
+    // The three functions below keep the column out of the PREDICATE/LAZY split of nested columns.
+    // The split passes one partially filled column from phase to phase, and here that would be a
+    // target-typed column handed to a storage-typed iterator.
     void set_lazy_output_requirement() override {}
+
+    bool has_lazy_read_target() const override { return false; }
+
+    void finalize_lazy_phase(MutableColumnPtr& dst) override;
 
     void set_read_phase(ReadPhase mode) override {
         ColumnIterator::set_read_phase(mode);
         _inner->set_read_phase(mode);
     }
 
-    void finalize_lazy_phase(MutableColumnPtr& dst) override;
-
-    // A type-changing iterator reads a complete source column and does not participate in nested
-    // PREDICATE/LAZY recovery. Keeping it out of that split prevents passing a target-typed
-    // placeholder column to the storage-typed inner iterator.
-    bool has_lazy_read_target() const override { return false; }
-
     bool need_to_read() const override { return _inner->need_to_read(); }
-
-    void remove_pruned_sub_iterators() override {}
 
     Status init_prefetcher(const SegmentPrefetchParams& params) override {
         return _inner->init_prefetcher(params);
+    }
+
+    Status prepare_read_ahead(const ColumnReadAheadHint& hint) override {
+        return _inner->prepare_read_ahead(hint);
     }
 
     void collect_prefetchers(
@@ -116,16 +99,15 @@ public:
     }
 
 private:
-    // Cast the storage-typed batch produced by the inner iterator and append the resulting
-    // rows into the caller-provided target-typed column `dst`.
-    Status _cast_and_append(const MutableColumnPtr& storage_column, MutableColumnPtr& dst,
-                            bool* has_null = nullptr);
+    // Cast the rows the inner iterator left in _storage_column and append them to `dst`.
+    Status _cast_and_append(MutableColumnPtr& dst, bool* has_null);
 
     ColumnIteratorUPtr _inner;
+    // The type of _storage_column: what the segment stores, nullable whenever the target is.
     DataTypePtr _storage_type;
     DataTypePtr _target_type;
+    PreparedCast _cast;
     MutableColumnPtr _storage_column;
-    std::shared_ptr<CastColumnReader> _zone_map_reader;
 };
 
 } // namespace doris::segment_v2

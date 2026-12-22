@@ -342,7 +342,9 @@ protected:
         _iter->_index_query_context->stats = &_stats;
         _iter->_column_states.resize(_read_schema->num_read_columns());
         _iter->_storage_name_and_type.resize(_read_schema->num_read_columns());
+        _iter->_storage_types.resize(_read_schema->num_read_columns());
         for (size_t i = 0; i < _read_schema->num_read_columns(); ++i) {
+            _iter->_storage_types[i] = _read_schema->data_type(i);
             _iter->_storage_name_and_type[i] =
                     std::make_pair(_read_schema->column(i)->name(), _read_schema->data_type(i));
         }

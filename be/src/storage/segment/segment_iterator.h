@@ -352,18 +352,12 @@ private:
     std::shared_ptr<Segment> _segment;
     // read schema from scanner
     ReadSchemaSPtr _schema;
-    // Current Segment's physical field name/type for each ReadSchema column. The type is captured
-    // before a CastColumnIterator converts the materialized column to the ReadSchema-requested type.
+    // The type the current segment stores each ReadSchema column as. The column iterators
+    // materialize the ReadSchema type whatever this is.
+    std::vector<DataTypePtr> _storage_types;
+    // The field name and value type of each column's inverted/ANN index. The type is the one in
+    // _storage_types, except where VariantColumnReader::subcolumn_index_type() says otherwise.
     std::vector<IndexFieldNameAndTypePair> _storage_name_and_type;
-    // Physical field name/type of each column's inverted/ANN index. Matches _storage_name_and_type
-    // except when a predefined non-string Variant subpath is read via HIERARCHICAL while its index
-    // was built on the predefined typed leaf subcolumn.
-    std::vector<IndexFieldNameAndTypePair> _index_storage_name_and_type;
-
-    const IndexFieldNameAndTypePair& _index_name_and_type(ColumnId cid) const {
-        return cid < _index_storage_name_and_type.size() ? _index_storage_name_and_type[cid]
-                                                         : _storage_name_and_type[cid];
-    }
     // vector idx -> column iterarator
     std::vector<std::unique_ptr<ColumnIterator>> _column_iterators;
     std::vector<std::unique_ptr<IndexIterator>> _index_iterators;

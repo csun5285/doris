@@ -111,10 +111,9 @@ struct Fixture {
         // for a count-fastpath scan: no predicate columns, no lazy
         // materialization, index fully answered every column's conditions.
         iter->_column_states.resize(read_schema->num_read_columns());
-        iter->_storage_name_and_type.resize(read_schema->num_read_columns());
+        iter->_storage_types.resize(read_schema->num_read_columns());
         for (size_t ordinal = 0; ordinal < read_schema->num_read_columns(); ++ordinal) {
-            iter->_storage_name_and_type[ordinal] = std::make_pair(
-                    read_schema->column(ordinal)->name(), read_schema->data_type(ordinal));
+            iter->_storage_types[ordinal] = read_schema->data_type(ordinal);
             iter->_column_states[ordinal].need_read_data = false;
         }
     }
@@ -374,7 +373,7 @@ TEST(CountEmitShortcut, EngageRefusalTruthTable) {
     {
         Fixture fx;
         fx.set_hit();
-        fx.iter->_storage_name_and_type[0].second = fx.read_schema->data_type(1);
+        fx.iter->_storage_types[0] = fx.read_schema->data_type(1);
         Block block = fx.read_schema->create_read_block();
         EXPECT_FALSE(fx.iter->_should_engage_count_emit_shortcut(&block));
     }

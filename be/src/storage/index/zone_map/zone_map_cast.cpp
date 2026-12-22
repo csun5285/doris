@@ -15,16 +15,17 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#include "storage/segment/cast_column_reader.h"
+#include "storage/index/zone_map/zone_map_cast.h"
 
 #include <cmath>
 
+#include "common/check.h"
 #include "core/call_on_type_index.h"
-#include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_relation.h"
 #include "core/data_type/primitive_type.h"
 #include "exprs/function/cast/cast_to_basic_number_common.h"
 #include "exprs/function/cast/cast_to_decimal.h"
+#include "storage/index/zone_map/zone_map_index.h"
 
 namespace doris::segment_v2 {
 namespace {
@@ -123,93 +124,50 @@ void set_conservative_zone_map(ZoneMap* zone_map) {
 
 } // namespace
 
-CastColumnReader::CastColumnReader(std::shared_ptr<ColumnReader> inner, DataTypePtr storage_type,
-                                   DataTypePtr target_type)
-        : _inner(std::move(inner)),
-          _storage_type(std::move(storage_type)),
-          _target_type(std::move(target_type)) {
-    DORIS_CHECK(_inner != nullptr);
-    DORIS_CHECK(can_cast_zone_map(_storage_type, _target_type));
-    _wrapper_only = remove_nullable(_storage_type)->equals(*remove_nullable(_target_type));
+bool can_cast_zone_map(const DataTypePtr& storage_type, const DataTypePtr& read_type) {
+    return classify_type_relation(storage_type, read_type) <= TypeRelation::kValueWidened;
 }
 
-bool CastColumnReader::can_cast_zone_map(const DataTypePtr& storage_type,
-                                         const DataTypePtr& target_type) {
-    DORIS_CHECK(storage_type != nullptr);
-    DORIS_CHECK(target_type != nullptr);
-    // Only a scalar has an ordered [min, max] to convert. A complex type may still relate to its
-    // requested type through widened elements, but that says nothing about an envelope.
-    if (is_complex_type(remove_nullable(storage_type)->get_primitive_type()) ||
-        is_complex_type(remove_nullable(target_type)->get_primitive_type())) {
-        return false;
-    }
-    // The ZoneMap stores plain values, so its envelope survives exactly when the value domain
-    // does not shrink: a wrapper-only difference keeps every endpoint, and a numeric widening is
-    // order-preserving, never overflows, and never turns a value into NULL. Narrowing and
-    // cross-family pairs give up ZoneMap pruning instead of modeling a lossy envelope; their
-    // data path still casts row by row.
-    return classify_type_relation(storage_type, target_type) <= TypeRelation::kValueWidened;
-}
-
-Status CastColumnReader::get_segment_zone_map(ZoneMap* zone_map) const {
+void cast_zone_map(const DataTypePtr& storage_type, const DataTypePtr& read_type,
+                   ZoneMap* zone_map) {
     DORIS_CHECK(zone_map != nullptr);
-    ZoneMap storage_zone_map;
-    RETURN_IF_ERROR(_inner->get_segment_zone_map(&storage_zone_map));
-    return _cast_zone_map(storage_zone_map, zone_map);
-}
-
-Status CastColumnReader::get_page_zone_map_count(const ColumnIteratorOptions& iter_opts,
-                                                 size_t* count) {
-    return _inner->get_page_zone_map_count(iter_opts, count);
-}
-
-Status CastColumnReader::get_page_zone_map(size_t page_index, RowRange* rows, ZoneMap* zone_map) {
-    ZoneMap storage_zone_map;
-    RETURN_IF_ERROR(_inner->get_page_zone_map(page_index, rows, &storage_zone_map));
-    return _cast_zone_map(storage_zone_map, zone_map);
-}
-
-Status CastColumnReader::_cast_zone_map(const ZoneMap& storage_zone_map,
-                                        ZoneMap* target_zone_map) const {
-    DORIS_CHECK(target_zone_map != nullptr);
-#ifdef BE_TEST
-    ++_zone_map_cast_count;
-#endif
-    *target_zone_map = storage_zone_map;
-    if (storage_zone_map.pass_all || storage_zone_map.has_nan ||
-        storage_zone_map.has_positive_inf || storage_zone_map.has_negative_inf) {
+    const TypeRelation relation = classify_type_relation(storage_type, read_type);
+    DORIS_CHECK(relation <= TypeRelation::kValueWidened)
+            << "zone map of " << storage_type->get_name() << " cannot be restated as "
+            << read_type->get_name();
+    if (relation <= TypeRelation::kNullableWidened) {
+        // The values are identical.
+        return;
+    }
+    if (zone_map->pass_all || zone_map->has_nan || zone_map->has_positive_inf ||
+        zone_map->has_negative_inf) {
         // Special values carry no ordered endpoints to convert.
-        set_conservative_zone_map(target_zone_map);
-        return Status::OK();
+        set_conservative_zone_map(zone_map);
+        return;
     }
-    if (!storage_zone_map.has_not_null) {
-        target_zone_map->min_value = Field();
-        target_zone_map->max_value = Field();
-        return Status::OK();
-    }
-    if (_wrapper_only) {
-        // The values are identical; only the nullable wrapper differs.
-        return Status::OK();
+    if (!zone_map->has_not_null) {
+        // Without a value the endpoints are unset or still hold the storage-typed initial values.
+        zone_map->min_value = Field();
+        zone_map->max_value = Field();
+        return;
     }
 
-    Field target_min;
-    Field target_max;
-    const bool min_cast_succeeded = cast_zone_map_endpoint(
-            storage_zone_map.min_value, _storage_type, _target_type, &target_min);
-    const bool max_cast_succeeded = cast_zone_map_endpoint(
-            storage_zone_map.max_value, _storage_type, _target_type, &target_max);
-    // A widening cast never overflows and a finite value stays finite; can_cast_zone_map()
-    // admitted only widening pairs.
+    Field min_value;
+    Field max_value;
+    const bool min_cast_succeeded =
+            cast_zone_map_endpoint(zone_map->min_value, storage_type, read_type, &min_value);
+    const bool max_cast_succeeded =
+            cast_zone_map_endpoint(zone_map->max_value, storage_type, read_type, &max_value);
+    // A widening cast never overflows, and a finite value stays finite.
     DORIS_CHECK(min_cast_succeeded && max_cast_succeeded)
-            << "widening zone-map cast failed from " << _storage_type->get_name() << " to "
-            << _target_type->get_name();
-    const PrimitiveType target_type = _target_type->get_primitive_type();
-    DORIS_CHECK(is_finite_float_field(target_min, target_type));
-    DORIS_CHECK(is_finite_float_field(target_max, target_type));
-    DORIS_CHECK(target_min <= target_max);
-    target_zone_map->min_value = std::move(target_min);
-    target_zone_map->max_value = std::move(target_max);
-    return Status::OK();
+            << "widening zone-map cast failed from " << storage_type->get_name() << " to "
+            << read_type->get_name();
+    const PrimitiveType read_primitive = read_type->get_primitive_type();
+    DORIS_CHECK(is_finite_float_field(min_value, read_primitive));
+    DORIS_CHECK(is_finite_float_field(max_value, read_primitive));
+    DORIS_CHECK(min_value <= max_value);
+    zone_map->min_value = std::move(min_value);
+    zone_map->max_value = std::move(max_value);
 }
 
 } // namespace doris::segment_v2

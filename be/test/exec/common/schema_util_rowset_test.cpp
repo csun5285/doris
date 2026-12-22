@@ -540,11 +540,12 @@ TEST_F(SchemaUtilRowsetTest, collect_path_stats_and_get_extended_compaction_sche
     non_variant_column.set_name("non_variant_column");
     non_variant_column.set_type(FieldType::OLAP_FIELD_TYPE_INT);
     DataTypePtr expected_read_type = std::make_shared<DataTypeString>();
-    auto data_type = segment->get_data_type_of(non_variant_column, expected_read_type, type_opts);
+    auto data_type =
+            segment->get_data_type_of(non_variant_column, expected_read_type, type_opts).value();
     EXPECT_TRUE(data_type->equals(*expected_read_type));
 
     auto get_data_type = [&](const TabletColumn& column) {
-        return segment->get_data_type_of(column, column.get_vec_type(), type_opts);
+        return segment->get_data_type_of(column, column.get_vec_type(), type_opts).value();
     };
 
     data_type = get_data_type(subcolumn_in_sparse);

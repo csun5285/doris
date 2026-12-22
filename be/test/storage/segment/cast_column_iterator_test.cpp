@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#include "storage/segment/cast_column_reader.h"
+#include "storage/segment/cast_column_iterator.h"
 
 #include <gtest/gtest.h>
 
@@ -24,43 +24,63 @@
 #include <utility>
 #include <vector>
 
+#include "core/assert_cast.h"
+#include "core/column/column_nullable.h"
+#include "core/column/column_vector.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_decimal.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_relation.h"
 #include "core/data_type/data_type_string.h"
+#include "storage/index/zone_map/zone_map_cast.h"
+#include "storage/index/zone_map/zone_map_index.h"
 #include "storage/predicate/block_column_predicate.h"
 #include "storage/predicate/null_predicate.h"
 #include "storage/predicate/predicate_creator.h"
-#include "storage/segment/cast_column_iterator.h"
+#include "storage/segment/column_read_ahead.h"
+#include "storage/segment/row_ranges.h"
 
 namespace doris::segment_v2 {
 namespace {
 
-class TestZoneMapColumnReader final : public ColumnReader {
+// Stands for a physical iterator that stores TINYINT values 0, 1, 2, ... and page zone maps.
+class TestStorageIterator final : public ColumnIterator {
 public:
-    TestZoneMapColumnReader(DataTypePtr data_type, ZoneMap segment_zone_map,
-                            std::vector<ZoneMap> page_zone_maps)
-            : _data_type(std::move(data_type)), _segment_zone_map(std::move(segment_zone_map)) {
-        _page_zone_maps.reserve(page_zone_maps.size());
+    TestStorageIterator() = default;
+    TestStorageIterator(const DataTypePtr& data_type, const std::vector<ZoneMap>& page_zone_maps)
+            : _data_type(data_type) {
         for (const auto& zone_map : page_zone_maps) {
-            ZoneMapPB proto;
-            zone_map.to_proto(&proto, _data_type);
-            _page_zone_maps.emplace_back(std::move(proto));
+            zone_map.to_proto(&_page_zone_maps.emplace_back(), data_type);
         }
     }
 
-    bool has_zone_map() const override { return true; }
+    Status init(const ColumnIteratorOptions& /*opts*/) override { return Status::OK(); }
 
-    Status get_segment_zone_map(ZoneMap* zone_map) const override {
-        *zone_map = _segment_zone_map;
+    Status seek_to_ordinal(ordinal_t ord) override {
+        _ordinal = ord;
         return Status::OK();
     }
 
-    Status get_page_zone_map_count(const ColumnIteratorOptions& /*iter_opts*/,
-                                   size_t* count) override {
-        ++_page_zone_map_reads;
+    ordinal_t get_current_ordinal() const override { return _ordinal; }
+
+    Status next_batch(size_t* n, MutableColumnPtr& dst, bool* has_null) override {
+        *has_null = false;
+        for (size_t i = 0; i < *n; ++i) {
+            append(_ordinal++, dst);
+        }
+        return Status::OK();
+    }
+
+    Status read_by_rowids(const rowid_t* rowids, size_t count, MutableColumnPtr& dst) override {
+        for (size_t i = 0; i < count; ++i) {
+            append(rowids[i], dst);
+        }
+        return Status::OK();
+    }
+
+    Status get_page_zone_map_count(size_t* count) override {
+        ++page_zone_map_reads;
         *count = _page_zone_maps.size();
         return Status::OK();
     }
@@ -72,19 +92,44 @@ public:
         return ZoneMap::from_proto(_page_zone_maps.at(page_index), _data_type, *zone_map);
     }
 
-    size_t page_zone_map_reads() const { return _page_zone_map_reads; }
+    Status prepare_read_ahead(const ColumnReadAheadHint& /*hint*/) override {
+        ++read_ahead_calls;
+        return Status::OK();
+    }
+
+    size_t page_zone_map_reads = 0;
+    size_t read_ahead_calls = 0;
+    bool filled_nullable_column = false;
 
 private:
+    void append(ordinal_t value, MutableColumnPtr& dst) {
+        filled_nullable_column = is_column_nullable(*dst);
+        dst->insert(Field::create_field<TYPE_TINYINT>(static_cast<Int8>(value)));
+    }
+
     DataTypePtr _data_type;
-    ZoneMap _segment_zone_map;
     std::vector<ZoneMapPB> _page_zone_maps;
-    size_t _page_zone_map_reads = 0;
+    ordinal_t _ordinal = 0;
 };
 
-class DummyColumnIterator final : public ColumnIterator {
+// The zone maps of one column that is stored as one type and read as another.
+class CastedZoneMaps {
 public:
-    Status seek_to_ordinal(ordinal_t) override { return Status::OK(); }
-    ordinal_t get_current_ordinal() const override { return 0; }
+    CastedZoneMaps(DataTypePtr storage_type, DataTypePtr target_type, ZoneMap segment_zone_map,
+                   const std::vector<ZoneMap>& page_zone_maps)
+            : _segment_zone_map(std::move(segment_zone_map)) {
+        auto inner = std::make_unique<TestStorageIterator>(storage_type, page_zone_maps);
+        _iterator =
+                std::make_unique<CastColumnIterator>(std::move(inner), storage_type, target_type);
+        cast_zone_map(storage_type, target_type, &_segment_zone_map);
+    }
+
+    const ZoneMap& segment_zone_map() const { return _segment_zone_map; }
+    ColumnIterator* iterator() { return _iterator.get(); }
+
+private:
+    ZoneMap _segment_zone_map;
+    std::unique_ptr<CastColumnIterator> _iterator;
 };
 
 template <PrimitiveType Type>
@@ -130,11 +175,11 @@ std::shared_ptr<AndBlockColumnPredicate> make_numeric_predicate(
 }
 
 Status evaluate_page_row_ranges(
-        ColumnReader* reader, const AndBlockColumnPredicate* col_predicates,
+        ColumnIterator* iterator, const AndBlockColumnPredicate* col_predicates,
         const std::vector<std::shared_ptr<const ColumnPredicate>>* delete_predicates,
         RowRanges* row_ranges) {
     size_t num_pages = 0;
-    RETURN_IF_ERROR(reader->get_page_zone_map_count({}, &num_pages));
+    RETURN_IF_ERROR(iterator->get_page_zone_map_count(&num_pages));
     if (num_pages == 0) {
         return Status::OK();
     }
@@ -142,7 +187,7 @@ Status evaluate_page_row_ranges(
     for (size_t i = 0; i < num_pages; ++i) {
         RowRange page_range;
         ZoneMap zone_map;
-        RETURN_IF_ERROR(reader->get_page_zone_map(i, &page_range, &zone_map));
+        RETURN_IF_ERROR(iterator->get_page_zone_map(i, &page_range, &zone_map));
         const auto result = col_predicates->evaluate_zonemap_filter(zone_map);
         if (result == ZoneMapFilterResult::kNoMatch) {
             continue;
@@ -177,17 +222,14 @@ void expect_pages(const RowRanges& ranges, const std::vector<uint32_t>& page_ind
     }
 }
 
-TEST(CastColumnReaderTest, TinyIntToIntUsesTargetTypedSegmentAndPageZoneMaps) {
+TEST(CastColumnIteratorTest, TinyIntToIntUsesTargetTypedSegmentAndPageZoneMaps) {
     auto storage_type = std::make_shared<DataTypeInt8>();
     auto target_type = std::make_shared<DataTypeInt32>();
-    auto inner = std::make_shared<TestZoneMapColumnReader>(
-            storage_type, make_zone_map<TYPE_TINYINT>(-5, 5),
-            std::vector<ZoneMap> {make_zone_map<TYPE_TINYINT>(-5, -1),
-                                  make_zone_map<TYPE_TINYINT>(2, 5)});
-    auto reader = std::make_shared<CastColumnReader>(inner, storage_type, target_type);
+    CastedZoneMaps reader(storage_type, target_type, make_zone_map<TYPE_TINYINT>(-5, 5),
+                          std::vector<ZoneMap> {make_zone_map<TYPE_TINYINT>(-5, -1),
+                                                make_zone_map<TYPE_TINYINT>(2, 5)});
 
-    ZoneMap segment_zone_map;
-    ASSERT_TRUE(reader->get_segment_zone_map(&segment_zone_map).ok());
+    const ZoneMap& segment_zone_map = reader.segment_zone_map();
     EXPECT_EQ(segment_zone_map.min_value.get_type(), TYPE_INT);
     EXPECT_EQ(segment_zone_map.max_value.get_type(), TYPE_INT);
     EXPECT_EQ(segment_zone_map.min_value.get<TYPE_INT>(), -5);
@@ -201,7 +243,7 @@ TEST(CastColumnReaderTest, TinyIntToIntUsesTargetTypedSegmentAndPageZoneMaps) {
               ZoneMapFilterResult::kNoMatch);
 
     RowRanges ranges = RowRanges::create_single(20);
-    ASSERT_TRUE(evaluate_page_row_ranges(reader.get(), eq_two.get(), nullptr, &ranges).ok());
+    ASSERT_TRUE(evaluate_page_row_ranges(reader.iterator(), eq_two.get(), nullptr, &ranges).ok());
     ASSERT_EQ(ranges.range_size(), 1);
     EXPECT_EQ(ranges.get_range_from(0), 10);
     EXPECT_EQ(ranges.get_range_to(0), 20);
@@ -210,45 +252,99 @@ TEST(CastColumnReaderTest, TinyIntToIntUsesTargetTypedSegmentAndPageZoneMaps) {
     EXPECT_EQ(lt_one_hundred->evaluate_zonemap_filter(segment_zone_map),
               ZoneMapFilterResult::kAllMatch);
 
-    // CastColumnIterator forwards page ZoneMap count and converted envelopes to CastColumnReader.
-    CastColumnIterator cast_iter(std::make_unique<DummyColumnIterator>(), storage_type, target_type,
-                                 reader);
-    ASSERT_TRUE(cast_iter.init({}).ok());
     size_t page_count = 0;
-    ASSERT_TRUE(cast_iter.get_page_zone_map_count(&page_count).ok());
+    ASSERT_TRUE(reader.iterator()->get_page_zone_map_count(&page_count).ok());
     ASSERT_EQ(page_count, 2);
     RowRange second_page_rows;
     ZoneMap second_page_zm;
-    ASSERT_TRUE(cast_iter.get_page_zone_map(1, &second_page_rows, &second_page_zm).ok());
+    ASSERT_TRUE(reader.iterator()->get_page_zone_map(1, &second_page_rows, &second_page_zm).ok());
     EXPECT_EQ(second_page_rows.from(), 10);
     EXPECT_EQ(second_page_rows.to(), 20);
     EXPECT_EQ(second_page_zm.min_value.get<TYPE_INT>(), 2);
     EXPECT_EQ(second_page_zm.max_value.get<TYPE_INT>(), 5);
-
-    const size_t reads_before = inner->page_zone_map_reads();
-    CastColumnIterator uncastable_iter(std::make_unique<DummyColumnIterator>(), storage_type,
-                                       target_type, nullptr);
-    ASSERT_TRUE(uncastable_iter.init({}).ok());
-    ASSERT_TRUE(uncastable_iter.get_page_zone_map_count(&page_count).ok());
-    EXPECT_EQ(page_count, 0);
-    EXPECT_EQ(inner->page_zone_map_reads(), reads_before);
 }
 
-TEST(CastColumnReaderTest, CastedZoneMapPrunesImpossibleRangesAndEvaluatesOppositePredicates) {
+// A narrowing has no envelope in the target type, so the inner zone maps are not even looked at.
+TEST(CastColumnIteratorTest, UncastableZoneMapReportsNoPages) {
+    auto inner = std::make_unique<TestStorageIterator>(
+            std::make_shared<DataTypeInt32>(),
+            std::vector<ZoneMap> {make_zone_map<TYPE_INT>(-5, 5)});
+    const auto* storage = inner.get();
+    CastColumnIterator iterator(std::move(inner), std::make_shared<DataTypeInt32>(),
+                                std::make_shared<DataTypeInt8>());
+    size_t page_count = 1;
+    ASSERT_TRUE(iterator.get_page_zone_map_count(&page_count).ok());
+    EXPECT_EQ(page_count, 0);
+    EXPECT_EQ(storage->page_zone_map_reads, 0);
+}
+
+TEST(CastColumnIteratorTest, CastsEveryBatchAndAppends) {
+    CastColumnIterator iterator(std::make_unique<TestStorageIterator>(),
+                                std::make_shared<DataTypeInt8>(),
+                                std::make_shared<DataTypeInt64>());
+    ASSERT_TRUE(iterator.init({}).ok());
+    MutableColumnPtr values = ColumnInt64::create();
+    bool has_null = true;
+    size_t rows = 3;
+    ASSERT_TRUE(iterator.next_batch(&rows, values, &has_null).ok());
+    EXPECT_FALSE(has_null);
+    rows = 2;
+    ASSERT_TRUE(iterator.next_batch(&rows, values, &has_null).ok());
+    const std::vector<rowid_t> rowids {7, 9};
+    ASSERT_TRUE(iterator.read_by_rowids(rowids.data(), rowids.size(), values).ok());
+    const std::vector<Int64> expected {0, 1, 2, 3, 4, 7, 9};
+    ASSERT_EQ(values->size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_EQ(assert_cast<const ColumnInt64&>(*values).get_element(i), expected[i]);
+    }
+}
+
+// The null-map-only read mode of a physical iterator needs a null map to fill, also for a column
+// that is stored NOT NULL. The buffer it reads into is therefore as nullable as the target.
+TEST(CastColumnIteratorTest, StorageBufferFollowsTargetNullability) {
+    for (const bool nullable : {false, true}) {
+        SCOPED_TRACE(nullable);
+        DataTypePtr target_type = std::make_shared<DataTypeInt64>();
+        if (nullable) {
+            target_type = make_nullable(target_type);
+        }
+        auto inner = std::make_unique<TestStorageIterator>();
+        const auto* storage = inner.get();
+        CastColumnIterator iterator(std::move(inner), std::make_shared<DataTypeInt8>(),
+                                    target_type);
+        ASSERT_TRUE(iterator.init({}).ok());
+        MutableColumnPtr values = target_type->create_column();
+        size_t rows = 3;
+        bool has_null = false;
+        ASSERT_TRUE(iterator.next_batch(&rows, values, &has_null).ok());
+        EXPECT_EQ(storage->filled_nullable_column, nullable);
+        ASSERT_EQ(values->size(), 3);
+        EXPECT_EQ(remove_nullable(values->get_ptr())->get_int(2), 2);
+    }
+}
+
+TEST(CastColumnIteratorTest, ForwardsReadAhead) {
+    auto inner = std::make_unique<TestStorageIterator>();
+    const auto* storage = inner.get();
+    CastColumnIterator iterator(std::move(inner), std::make_shared<DataTypeInt8>(),
+                                std::make_shared<DataTypeInt64>());
+    const rowid_t rowid = 3;
+    ASSERT_TRUE(iterator.prepare_read_ahead(ExactRowReadAheadHint {{&rowid, 1}}).ok());
+    EXPECT_EQ(storage->read_ahead_calls, 1);
+}
+
+TEST(CastColumnIteratorTest, CastedZoneMapPrunesImpossibleRangesAndEvaluatesOppositePredicates) {
     auto storage_type = std::make_shared<DataTypeInt16>();
     auto target_type = std::make_shared<DataTypeInt32>();
     auto segment_zone_map = make_zone_map<TYPE_SMALLINT>(20001, 30000);
     segment_zone_map.has_null = true;
     ZoneMap all_null_page;
     all_null_page.has_null = true;
-    auto inner = std::make_shared<TestZoneMapColumnReader>(
-            storage_type, std::move(segment_zone_map),
-            std::vector<ZoneMap> {std::move(all_null_page),
-                                  make_zone_map<TYPE_SMALLINT>(25001, 30000)});
-    CastColumnReader reader(inner, storage_type, target_type);
+    CastedZoneMaps reader(storage_type, target_type, std::move(segment_zone_map),
+                          std::vector<ZoneMap> {std::move(all_null_page),
+                                                make_zone_map<TYPE_SMALLINT>(25001, 30000)});
 
-    ZoneMap casted_segment_zm;
-    ASSERT_TRUE(reader.get_segment_zone_map(&casted_segment_zm).ok());
+    const ZoneMap& casted_segment_zm = reader.segment_zone_map();
 
     // 200000 exceeds the SMALLINT storage domain; only the widened envelope can express it.
     auto impossible = make_int_predicate<PredicateType::GT>(200000);
@@ -256,7 +352,8 @@ TEST(CastColumnReaderTest, CastedZoneMapPrunesImpossibleRangesAndEvaluatesOpposi
               ZoneMapFilterResult::kNoMatch);
 
     RowRanges ranges = RowRanges::create_single(20);
-    ASSERT_TRUE(evaluate_page_row_ranges(&reader, impossible.get(), nullptr, &ranges).ok());
+    ASSERT_TRUE(
+            evaluate_page_row_ranges(reader.iterator(), impossible.get(), nullptr, &ranges).ok());
     EXPECT_TRUE(ranges.is_empty());
 
     auto universal = make_int_predicate<PredicateType::LT>(200000);
@@ -269,8 +366,9 @@ TEST(CastColumnReaderTest, CastedZoneMapPrunesImpossibleRangesAndEvaluatesOpposi
     std::vector<std::shared_ptr<const ColumnPredicate>> delete_predicates {
             make_int_column_predicate<PredicateType::GT>(0, true)};
     ranges = RowRanges::create_single(20);
-    ASSERT_TRUE(
-            evaluate_page_row_ranges(&reader, universal.get(), &delete_predicates, &ranges).ok());
+    ASSERT_TRUE(evaluate_page_row_ranges(reader.iterator(), universal.get(), &delete_predicates,
+                                         &ranges)
+                        .ok());
     EXPECT_TRUE(ranges.is_empty());
 
     auto may_match = make_int_predicate<PredicateType::GT>(20000);
@@ -278,7 +376,8 @@ TEST(CastColumnReaderTest, CastedZoneMapPrunesImpossibleRangesAndEvaluatesOpposi
               ZoneMapFilterResult::kMayMatch);
 
     ranges = RowRanges::create_single(20);
-    ASSERT_TRUE(evaluate_page_row_ranges(&reader, may_match.get(), nullptr, &ranges).ok());
+    ASSERT_TRUE(
+            evaluate_page_row_ranges(reader.iterator(), may_match.get(), nullptr, &ranges).ok());
     EXPECT_EQ(ranges.count(), 10);
 
     // NOT (c > 200000) holds for every row in [20001, 30000] U {NULL}, so both the segment and
@@ -287,28 +386,28 @@ TEST(CastColumnReaderTest, CastedZoneMapPrunesImpossibleRangesAndEvaluatesOpposi
     EXPECT_EQ(opposite->evaluate_zonemap_filter(casted_segment_zm), ZoneMapFilterResult::kAllMatch);
 
     ranges = RowRanges::create_single(20);
-    ASSERT_TRUE(evaluate_page_row_ranges(&reader, opposite.get(), nullptr, &ranges).ok());
+    ASSERT_TRUE(evaluate_page_row_ranges(reader.iterator(), opposite.get(), nullptr, &ranges).ok());
     EXPECT_EQ(ranges.count(), 20);
 }
 
-TEST(CastColumnReaderTest, WideningComparisonsPruneThroughCastedPageZoneMaps) {
+TEST(CastColumnIteratorTest, WideningComparisonsPruneThroughCastedPageZoneMaps) {
     auto storage_type = std::make_shared<DataTypeInt16>();
     auto target_type = std::make_shared<DataTypeInt32>();
     ZoneMap segment_zone_map = make_zone_map<TYPE_SMALLINT>(-20, 20);
     segment_zone_map.has_null = true;
     ZoneMap all_null_page;
     all_null_page.has_null = true;
-    auto inner = std::make_shared<TestZoneMapColumnReader>(
-            storage_type, std::move(segment_zone_map),
+    CastedZoneMaps reader(
+            storage_type, target_type, std::move(segment_zone_map),
             std::vector<ZoneMap> {make_zone_map<TYPE_SMALLINT>(-20, -1),
                                   make_zone_map<TYPE_SMALLINT>(0, 0),
                                   make_zone_map<TYPE_SMALLINT>(1, 20), std::move(all_null_page)});
-    CastColumnReader reader(inner, storage_type, target_type);
 
     const auto expect_comparison_pages = [&](const auto& predicate,
                                              const std::vector<uint32_t>& page_indexes) {
         RowRanges ranges = RowRanges::create_single(40);
-        ASSERT_TRUE(evaluate_page_row_ranges(&reader, predicate.get(), nullptr, &ranges).ok());
+        ASSERT_TRUE(evaluate_page_row_ranges(reader.iterator(), predicate.get(), nullptr, &ranges)
+                            .ok());
         expect_pages(ranges, page_indexes);
     };
 
@@ -320,105 +419,97 @@ TEST(CastColumnReaderTest, WideningComparisonsPruneThroughCastedPageZoneMaps) {
     expect_comparison_pages(make_int_predicate<PredicateType::GE>(0), {1, 2});
 }
 
-TEST(CastColumnReaderTest, NullPredicateEvaluatesAgainstCastedZoneMap) {
+TEST(CastColumnIteratorTest, NullPredicateEvaluatesAgainstCastedZoneMap) {
     auto storage_type = std::make_shared<DataTypeInt16>();
     auto target_type = std::make_shared<DataTypeInt32>();
     ZoneMap segment_zone_map = make_zone_map<TYPE_SMALLINT>(1, 10);
     segment_zone_map.has_null = true;
     ZoneMap nullable_page = make_zone_map<TYPE_SMALLINT>(1, 10);
     nullable_page.has_null = true;
-    auto inner = std::make_shared<TestZoneMapColumnReader>(
-            storage_type, std::move(segment_zone_map),
+    CastedZoneMaps reader(
+            storage_type, target_type, std::move(segment_zone_map),
             std::vector<ZoneMap> {std::move(nullable_page), make_zone_map<TYPE_SMALLINT>(1, 10)});
-    CastColumnReader reader(inner, storage_type, target_type);
-    const size_t initial_cast_count = reader.zone_map_cast_count_for_test();
 
     auto is_null = AndBlockColumnPredicate::create_shared();
     is_null->add_column_predicate(SingleColumnBlockPredicate::create_unique(
             NullPredicate::create_shared(0, "c", true, TYPE_INT)));
 
-    ZoneMap casted_segment_zm;
-    ASSERT_TRUE(reader.get_segment_zone_map(&casted_segment_zm).ok());
+    const ZoneMap& casted_segment_zm = reader.segment_zone_map();
     EXPECT_EQ(is_null->evaluate_zonemap_filter(casted_segment_zm), ZoneMapFilterResult::kMayMatch);
-    EXPECT_GT(reader.zone_map_cast_count_for_test(), initial_cast_count);
 
     RowRanges ranges = RowRanges::create_single(20);
-    ASSERT_TRUE(evaluate_page_row_ranges(&reader, is_null.get(), nullptr, &ranges).ok());
+    ASSERT_TRUE(evaluate_page_row_ranges(reader.iterator(), is_null.get(), nullptr, &ranges).ok());
     expect_pages(ranges, {0});
-    EXPECT_GT(reader.zone_map_cast_count_for_test(), initial_cast_count + 1);
 }
 
-TEST(CastColumnReaderTest, RejectsNonMonotonicStringToIntZoneMapCast) {
-    EXPECT_FALSE(CastColumnReader::can_cast_zone_map(std::make_shared<DataTypeString>(),
-                                                     std::make_shared<DataTypeInt32>()));
+TEST(CastColumnIteratorTest, RejectsNonMonotonicStringToIntZoneMapCast) {
+    EXPECT_FALSE(can_cast_zone_map(std::make_shared<DataTypeString>(),
+                                   std::make_shared<DataTypeInt32>()));
 }
 
-TEST(CastColumnReaderTest, SupportsWrapperWideningAndCastsWithinNumericFamilies) {
+TEST(CastColumnIteratorTest, SupportsWrapperWideningAndCastsWithinNumericFamilies) {
     // A wrapper-only difference keeps the endpoint values and is always convertible, for
     // non-numeric value types too. The reverse direction removes nullability and refuses.
-    EXPECT_TRUE(CastColumnReader::can_cast_zone_map(
-            std::make_shared<DataTypeInt32>(), make_nullable(std::make_shared<DataTypeInt32>())));
-    EXPECT_TRUE(CastColumnReader::can_cast_zone_map(
-            std::make_shared<DataTypeString>(), make_nullable(std::make_shared<DataTypeString>())));
-    EXPECT_FALSE(CastColumnReader::can_cast_zone_map(
-            make_nullable(std::make_shared<DataTypeInt32>()), std::make_shared<DataTypeInt32>()));
+    EXPECT_TRUE(can_cast_zone_map(std::make_shared<DataTypeInt32>(),
+                                  make_nullable(std::make_shared<DataTypeInt32>())));
+    EXPECT_TRUE(can_cast_zone_map(std::make_shared<DataTypeString>(),
+                                  make_nullable(std::make_shared<DataTypeString>())));
+    EXPECT_FALSE(can_cast_zone_map(make_nullable(std::make_shared<DataTypeInt32>()),
+                                   std::make_shared<DataTypeInt32>()));
 
-    // Only a scalar has an ordered [min, max] to convert. A complex type is refused even when
-    // just its wrapper differs, which the type relation alone would still allow.
+    // That holds for any type, although a complex column has no zone map to restate. Its elements
+    // are not looked into.
     const auto int32_array =
             std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeInt32>()));
     EXPECT_EQ(classify_type_relation(int32_array, make_nullable(int32_array)),
               TypeRelation::kNullableWidened);
-    EXPECT_FALSE(CastColumnReader::can_cast_zone_map(int32_array, make_nullable(int32_array)));
+    EXPECT_TRUE(can_cast_zone_map(int32_array, make_nullable(int32_array)));
+    EXPECT_FALSE(can_cast_zone_map(int32_array, std::make_shared<DataTypeArray>(make_nullable(
+                                                        std::make_shared<DataTypeInt64>()))));
 
     auto decimal32 = std::make_shared<DataTypeDecimal32>(9, 2);
     auto decimal64 = std::make_shared<DataTypeDecimal64>(18, 4);
     auto decimal128 = std::make_shared<DataTypeDecimal128>(38, 6);
     auto decimal256 = std::make_shared<DataTypeDecimal256>(76, 8);
 
-    EXPECT_TRUE(CastColumnReader::can_cast_zone_map(std::make_shared<DataTypeInt16>(),
-                                                    std::make_shared<DataTypeInt64>()));
-    EXPECT_TRUE(CastColumnReader::can_cast_zone_map(std::make_shared<DataTypeFloat32>(),
-                                                    std::make_shared<DataTypeFloat64>()));
-    EXPECT_TRUE(CastColumnReader::can_cast_zone_map(decimal32, decimal64));
-    EXPECT_TRUE(CastColumnReader::can_cast_zone_map(decimal128, decimal256));
+    EXPECT_TRUE(can_cast_zone_map(std::make_shared<DataTypeInt16>(),
+                                  std::make_shared<DataTypeInt64>()));
+    EXPECT_TRUE(can_cast_zone_map(std::make_shared<DataTypeFloat32>(),
+                                  std::make_shared<DataTypeFloat64>()));
+    EXPECT_TRUE(can_cast_zone_map(decimal32, decimal64));
+    EXPECT_TRUE(can_cast_zone_map(decimal128, decimal256));
 
-    EXPECT_FALSE(CastColumnReader::can_cast_zone_map(std::make_shared<DataTypeInt16>(),
-                                                     std::make_shared<DataTypeFloat32>()));
-    EXPECT_FALSE(CastColumnReader::can_cast_zone_map(std::make_shared<DataTypeFloat64>(),
-                                                     std::make_shared<DataTypeInt32>()));
-    EXPECT_FALSE(
-            CastColumnReader::can_cast_zone_map(decimal64, std::make_shared<DataTypeFloat64>()));
-    EXPECT_FALSE(
-            CastColumnReader::can_cast_zone_map(std::make_shared<DataTypeFloat64>(), decimal64));
-    EXPECT_FALSE(CastColumnReader::can_cast_zone_map(std::make_shared<DataTypeInt64>(), decimal64));
-    EXPECT_FALSE(CastColumnReader::can_cast_zone_map(decimal64, std::make_shared<DataTypeInt64>()));
+    EXPECT_FALSE(can_cast_zone_map(std::make_shared<DataTypeInt16>(),
+                                   std::make_shared<DataTypeFloat32>()));
+    EXPECT_FALSE(can_cast_zone_map(std::make_shared<DataTypeFloat64>(),
+                                   std::make_shared<DataTypeInt32>()));
+    EXPECT_FALSE(can_cast_zone_map(decimal64, std::make_shared<DataTypeFloat64>()));
+    EXPECT_FALSE(can_cast_zone_map(std::make_shared<DataTypeFloat64>(), decimal64));
+    EXPECT_FALSE(can_cast_zone_map(std::make_shared<DataTypeInt64>(), decimal64));
+    EXPECT_FALSE(can_cast_zone_map(decimal64, std::make_shared<DataTypeInt64>()));
 
     // Narrowing directions cannot produce a sound envelope and refuse zone-map casting; the
     // data path still narrows for narrowed variant subpaths through the generic cast.
-    EXPECT_FALSE(CastColumnReader::can_cast_zone_map(std::make_shared<DataTypeInt64>(),
-                                                     std::make_shared<DataTypeInt16>()));
-    EXPECT_FALSE(CastColumnReader::can_cast_zone_map(std::make_shared<DataTypeFloat64>(),
-                                                     std::make_shared<DataTypeFloat32>()));
-    EXPECT_FALSE(CastColumnReader::can_cast_zone_map(decimal64, decimal32));
+    EXPECT_FALSE(can_cast_zone_map(std::make_shared<DataTypeInt64>(),
+                                   std::make_shared<DataTypeInt16>()));
+    EXPECT_FALSE(can_cast_zone_map(std::make_shared<DataTypeFloat64>(),
+                                   std::make_shared<DataTypeFloat32>()));
+    EXPECT_FALSE(can_cast_zone_map(decimal64, decimal32));
     // A scale or integer-digit shrink refuses even when the physical width grows.
-    EXPECT_FALSE(CastColumnReader::can_cast_zone_map(std::make_shared<DataTypeDecimal64>(18, 4),
-                                                     std::make_shared<DataTypeDecimal128>(20, 3)));
-    EXPECT_FALSE(CastColumnReader::can_cast_zone_map(std::make_shared<DataTypeDecimal64>(18, 4),
-                                                     std::make_shared<DataTypeDecimal128>(10, 6)));
+    EXPECT_FALSE(can_cast_zone_map(std::make_shared<DataTypeDecimal64>(18, 4),
+                                   std::make_shared<DataTypeDecimal128>(20, 3)));
+    EXPECT_FALSE(can_cast_zone_map(std::make_shared<DataTypeDecimal64>(18, 4),
+                                   std::make_shared<DataTypeDecimal128>(10, 6)));
 }
 
-TEST(CastColumnReaderTest, FloatAndDoubleCastsUseTargetTypedZoneMaps) {
+TEST(CastColumnIteratorTest, FloatAndDoubleCastsUseTargetTypedZoneMaps) {
     auto float_type = std::make_shared<DataTypeFloat32>();
     auto double_type = std::make_shared<DataTypeFloat64>();
-    auto widening_inner = std::make_shared<TestZoneMapColumnReader>(
-            float_type, make_zone_map<TYPE_FLOAT>(-5.0F, 5.0F),
-            std::vector<ZoneMap> {make_zone_map<TYPE_FLOAT>(-5.0F, -1.0F),
-                                  make_zone_map<TYPE_FLOAT>(2.0F, 5.0F)});
-    CastColumnReader widening_reader(widening_inner, float_type, double_type);
+    CastedZoneMaps widening_reader(float_type, double_type, make_zone_map<TYPE_FLOAT>(-5.0F, 5.0F),
+                                   std::vector<ZoneMap> {make_zone_map<TYPE_FLOAT>(-5.0F, -1.0F),
+                                                         make_zone_map<TYPE_FLOAT>(2.0F, 5.0F)});
 
-    ZoneMap widening_zone_map;
-    ASSERT_TRUE(widening_reader.get_segment_zone_map(&widening_zone_map).ok());
+    const ZoneMap& widening_zone_map = widening_reader.segment_zone_map();
     EXPECT_EQ(widening_zone_map.min_value.get_type(), TYPE_DOUBLE);
     EXPECT_EQ(widening_zone_map.max_value.get_type(), TYPE_DOUBLE);
     EXPECT_DOUBLE_EQ(widening_zone_map.min_value.get<TYPE_DOUBLE>(), -5.0);
@@ -426,22 +517,21 @@ TEST(CastColumnReaderTest, FloatAndDoubleCastsUseTargetTypedZoneMaps) {
 
     RowRanges ranges = RowRanges::create_single(20);
     auto eq_two = make_numeric_predicate<TYPE_DOUBLE, PredicateType::EQ>(double_type, 2.0);
-    ASSERT_TRUE(evaluate_page_row_ranges(&widening_reader, eq_two.get(), nullptr, &ranges).ok());
+    ASSERT_TRUE(evaluate_page_row_ranges(widening_reader.iterator(), eq_two.get(), nullptr, &ranges)
+                        .ok());
     expect_pages(ranges, {1});
 }
 
-TEST(CastColumnReaderTest, DecimalWideningRescalesEndpoints) {
+TEST(CastColumnIteratorTest, DecimalWideningRescalesEndpoints) {
     auto storage_type = std::make_shared<DataTypeDecimal32>(5, 1);
     auto target_type = std::make_shared<DataTypeDecimal64>(10, 2);
-    auto inner = std::make_shared<TestZoneMapColumnReader>(
-            storage_type, make_zone_map<TYPE_DECIMAL32>(Decimal32(12), Decimal32(23)),
+    CastedZoneMaps reader(
+            storage_type, target_type, make_zone_map<TYPE_DECIMAL32>(Decimal32(12), Decimal32(23)),
             std::vector<ZoneMap> {make_zone_map<TYPE_DECIMAL32>(Decimal32(12), Decimal32(12)),
                                   make_zone_map<TYPE_DECIMAL32>(Decimal32(23), Decimal32(23))});
-    CastColumnReader reader(inner, storage_type, target_type);
 
     // 1.2 and 2.3 at scale 1 become 120 and 230 at scale 2.
-    ZoneMap segment_zone_map;
-    ASSERT_TRUE(reader.get_segment_zone_map(&segment_zone_map).ok());
+    const ZoneMap& segment_zone_map = reader.segment_zone_map();
     EXPECT_EQ(segment_zone_map.min_value.get_type(), TYPE_DECIMAL64);
     EXPECT_EQ(segment_zone_map.max_value.get_type(), TYPE_DECIMAL64);
     EXPECT_EQ(segment_zone_map.min_value.get<TYPE_DECIMAL64>(), Decimal64(120));
@@ -450,20 +540,21 @@ TEST(CastColumnReaderTest, DecimalWideningRescalesEndpoints) {
     auto eq_one_point_two =
             make_numeric_predicate<TYPE_DECIMAL64, PredicateType::EQ>(target_type, Decimal64(120));
     RowRanges ranges = RowRanges::create_single(20);
-    ASSERT_TRUE(evaluate_page_row_ranges(&reader, eq_one_point_two.get(), nullptr, &ranges).ok());
+    ASSERT_TRUE(
+            evaluate_page_row_ranges(reader.iterator(), eq_one_point_two.get(), nullptr, &ranges)
+                    .ok());
     expect_pages(ranges, {0});
 }
 
-TEST(CastColumnReaderTest, GenericDeleteZoneMapRequiresEveryCastedValueToMatch) {
+TEST(CastColumnIteratorTest, GenericDeleteZoneMapRequiresEveryCastedValueToMatch) {
     auto storage_type = std::make_shared<DataTypeDecimal32>(5, 1);
     auto target_type = std::make_shared<DataTypeDecimal64>(10, 2);
     ZoneMap page_with_null = make_zone_map<TYPE_DECIMAL32>(Decimal32(12), Decimal32(12));
     page_with_null.has_null = true;
-    auto inner = std::make_shared<TestZoneMapColumnReader>(
-            storage_type, make_zone_map<TYPE_DECIMAL32>(Decimal32(12), Decimal32(12)),
+    CastedZoneMaps reader(
+            storage_type, target_type, make_zone_map<TYPE_DECIMAL32>(Decimal32(12), Decimal32(12)),
             std::vector<ZoneMap> {make_zone_map<TYPE_DECIMAL32>(Decimal32(12), Decimal32(12)),
                                   std::move(page_with_null)});
-    CastColumnReader reader(inner, storage_type, target_type);
 
     // The fully valid page is provably covered by the delete condition; the nullable page is
     // retained because its NULL rows never satisfy the delete condition.
@@ -473,32 +564,29 @@ TEST(CastColumnReaderTest, GenericDeleteZoneMapRequiresEveryCastedValueToMatch) 
             make_numeric_column_predicate<TYPE_DECIMAL64, PredicateType::EQ>(target_type,
                                                                              Decimal64(120), true)};
     RowRanges ranges = RowRanges::create_single(20);
-    ASSERT_TRUE(
-            evaluate_page_row_ranges(&reader, eq_one_point_two.get(), &delete_predicates, &ranges)
-                    .ok());
+    ASSERT_TRUE(evaluate_page_row_ranges(reader.iterator(), eq_one_point_two.get(),
+                                         &delete_predicates, &ranges)
+                        .ok());
     expect_pages(ranges, {1});
 }
 
-TEST(CastColumnReaderTest, WrapperOnlyDifferenceKeepsEndpointValues) {
+TEST(CastColumnIteratorTest, WrapperOnlyDifferenceKeepsEndpointValues) {
     auto storage_type = std::make_shared<DataTypeString>();
     auto target_type = make_nullable(std::make_shared<DataTypeString>());
     ZoneMap zone_map;
     zone_map.min_value = Field::create_field<TYPE_STRING>(String("apple"));
     zone_map.max_value = Field::create_field<TYPE_STRING>(String("pear"));
     zone_map.has_not_null = true;
-    auto inner = std::make_shared<TestZoneMapColumnReader>(storage_type, zone_map,
-                                                           std::vector<ZoneMap> {zone_map});
-    CastColumnReader reader(inner, storage_type, target_type);
+    CastedZoneMaps reader(storage_type, target_type, zone_map, std::vector<ZoneMap> {zone_map});
 
-    ZoneMap target_zone_map;
-    ASSERT_TRUE(reader.get_segment_zone_map(&target_zone_map).ok());
+    const ZoneMap& target_zone_map = reader.segment_zone_map();
     EXPECT_EQ(target_zone_map.min_value.get<TYPE_STRING>(), "apple");
     EXPECT_EQ(target_zone_map.max_value.get<TYPE_STRING>(), "pear");
     EXPECT_FALSE(target_zone_map.has_null);
     EXPECT_TRUE(target_zone_map.has_not_null);
 }
 
-TEST(CastColumnReaderTest, FloatingSpecialValuesFallBackConservatively) {
+TEST(CastColumnIteratorTest, FloatingSpecialValuesFallBackConservatively) {
     auto storage_type = std::make_shared<DataTypeFloat32>();
     auto target_type = std::make_shared<DataTypeFloat64>();
     ZoneMap special_zone_map = make_zone_map<TYPE_FLOAT>(-1.0F, 1.0F);
@@ -506,13 +594,10 @@ TEST(CastColumnReaderTest, FloatingSpecialValuesFallBackConservatively) {
     special_zone_map.has_positive_inf = true;
     special_zone_map.has_nan = true;
     ZoneMap special_page_zone_map = special_zone_map;
-    auto inner = std::make_shared<TestZoneMapColumnReader>(
-            storage_type, std::move(special_zone_map),
-            std::vector<ZoneMap> {std::move(special_page_zone_map)});
-    CastColumnReader reader(inner, storage_type, target_type);
+    CastedZoneMaps reader(storage_type, target_type, std::move(special_zone_map),
+                          std::vector<ZoneMap> {std::move(special_page_zone_map)});
 
-    ZoneMap target_zone_map;
-    ASSERT_TRUE(reader.get_segment_zone_map(&target_zone_map).ok());
+    const ZoneMap& target_zone_map = reader.segment_zone_map();
     EXPECT_TRUE(target_zone_map.pass_all);
     EXPECT_TRUE(target_zone_map.has_null);
     EXPECT_TRUE(target_zone_map.has_not_null);
@@ -522,7 +607,7 @@ TEST(CastColumnReaderTest, FloatingSpecialValuesFallBackConservatively) {
 
     auto eq_zero = make_numeric_predicate<TYPE_DOUBLE, PredicateType::EQ>(target_type, 0.0);
     RowRanges ranges = RowRanges::create_single(10);
-    ASSERT_TRUE(evaluate_page_row_ranges(&reader, eq_zero.get(), nullptr, &ranges).ok());
+    ASSERT_TRUE(evaluate_page_row_ranges(reader.iterator(), eq_zero.get(), nullptr, &ranges).ok());
     expect_pages(ranges, {0});
 }
 

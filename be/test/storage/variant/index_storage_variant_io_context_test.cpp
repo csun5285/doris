@@ -35,12 +35,12 @@
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
+#include "storage/index/zone_map/zone_map_cast.h"
 #include "storage/iterators.h"
 #include "storage/predicate/predicate_creator.h"
 #include "storage/rowset/beta_rowset.h"
 #include "storage/schema.h"
 #include "storage/segment/cast_column_iterator.h"
-#include "storage/segment/cast_column_reader.h"
 #include "testutil/index_storage_test_util.h"
 
 namespace doris::index_storage_test {
@@ -174,7 +174,10 @@ TEST_F(IndexStorageVariantIoContextTest,
             segment->new_column_iterator(requested_column, &batch_iterator, &read_options).ok());
     ASSERT_NE(dynamic_cast<segment_v2::CastColumnIterator*>(batch_iterator.get()), nullptr);
 
-    const DataTypePtr storage_type = segment->get_data_type_of(requested_column, read_options);
+    const DataTypePtr storage_type =
+            segment->get_data_type_of(requested_column, requested_column.get_vec_type(),
+                                      read_options)
+                    .value();
     const DataTypePtr requested_type = requested_column.get_vec_type();
     ASSERT_NE(storage_type, nullptr);
     ASSERT_NE(requested_type, nullptr);
@@ -395,7 +398,7 @@ void expect_segment_pruned_by_zone_map(const segment_v2::SegmentSharedPtr& segme
     EXPECT_EQ(block.rows(), 0);
 }
 
-TEST_F(IndexStorageVariantIoContextTest, WidenedVariantLeafPrunesThroughCastColumnReader) {
+TEST_F(IndexStorageVariantIoContextTest, WidenedVariantLeafKeepsZoneMapPruning) {
     VariantColumnSpec variant;
     variant.unique_id = kVariantUid;
     variant.name = "v";
@@ -438,7 +441,10 @@ TEST_F(IndexStorageVariantIoContextTest, WidenedVariantLeafPrunesThroughCastColu
     segment_v2::ColumnIteratorUPtr column_iterator;
     ASSERT_TRUE(
             segment->new_column_iterator(requested_column, &column_iterator, &read_options).ok());
-    const DataTypePtr storage_type = segment->get_data_type_of(requested_column, read_options);
+    const DataTypePtr storage_type =
+            segment->get_data_type_of(requested_column, requested_column.get_vec_type(),
+                                      read_options)
+                    .value();
     ASSERT_NE(dynamic_cast<segment_v2::CastColumnIterator*>(column_iterator.get()), nullptr);
     ASSERT_NE(storage_type, nullptr);
     EXPECT_EQ(storage_type->get_primitive_type(), PrimitiveType::TYPE_INT);
@@ -508,14 +514,16 @@ TEST_F(IndexStorageVariantIoContextTest, NarrowedVariantLeafGivesUpZoneMapPrunin
     segment_v2::ColumnIteratorUPtr column_iterator;
     ASSERT_TRUE(
             segment->new_column_iterator(requested_column, &column_iterator, &read_options).ok());
-    const DataTypePtr storage_type = segment->get_data_type_of(requested_column, read_options);
+    const DataTypePtr storage_type =
+            segment->get_data_type_of(requested_column, requested_column.get_vec_type(),
+                                      read_options)
+                    .value();
     // The data path still narrows row by row; only the zone map is given up.
     ASSERT_NE(dynamic_cast<segment_v2::CastColumnIterator*>(column_iterator.get()), nullptr);
     ASSERT_NE(storage_type, nullptr);
     EXPECT_EQ(storage_type->get_primitive_type(), PrimitiveType::TYPE_BIGINT);
     EXPECT_EQ(requested_column.get_vec_type()->get_primitive_type(), PrimitiveType::TYPE_INT);
-    EXPECT_FALSE(segment_v2::CastColumnReader::can_cast_zone_map(storage_type,
-                                                                 requested_column.get_vec_type()));
+    EXPECT_FALSE(segment_v2::can_cast_zone_map(storage_type, requested_column.get_vec_type()));
 
     auto file_reader = segment->file_reader();
     segment_v2::ColumnIteratorOptions iterator_options;

@@ -200,7 +200,7 @@ public:
     Status new_iterator(ColumnIteratorUPtr* iterator, const TabletColumn* col,
                         const StorageReadOptions* opt, ColumnReaderCache* column_reader_cache,
                         PathToBinaryColumnCache* binary_column_cache_ptr = nullptr,
-                        std::shared_ptr<ColumnReader>* leaf_column_reader = nullptr);
+                        DataTypePtr* storage_type = nullptr);
 
     virtual const SubcolumnColumnMetaInfo::Node* get_subcolumn_meta_by_path(
             const PathInData& relative_path) const;
@@ -222,6 +222,12 @@ public:
     TabletIndexes find_subcolumn_tablet_indexes(const TabletColumn& target_column,
                                                 const DataTypePtr& data_type,
                                                 OlapReaderStatistics* stats = nullptr);
+
+    // The type of the values in the inverted index of `target_column`, whose data this segment
+    // stores as `data_type`. The two differ only for a predefined path that also has object
+    // children in this segment.
+    DataTypePtr subcolumn_index_type(const TabletColumn& target_column,
+                                     const DataTypePtr& data_type) const;
 
     bool exist_in_sparse_column(const PathInData& path) const;
 

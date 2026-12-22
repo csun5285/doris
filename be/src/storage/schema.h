@@ -78,6 +78,18 @@ public:
     // For a column the tablet schema does not have yet, e.g. one a light schema change just added.
     static TabletColumn tablet_column_from_slot(const SlotDescriptor& slot);
 
+    // Builds the column a sub path slot of the VARIANT column `root` reads. Its type is the slot's:
+    // a concrete one when FE narrowed the sub path, otherwise VARIANT. The variant layout (max
+    // subcolumns, doc mode, sparse/nested settings) comes from `root`, since a narrowed slot no
+    // longer carries it.
+    static TabletColumn variant_subcolumn_from_slot(const TabletColumn& root,
+                                                    const SlotDescriptor& slot);
+
+    // The ordinal in `tablet_schema` of the column `slot` reads, or -1. A sub path slot resolves to
+    // the column variant_subcolumn_from_slot() built for it, once that is part of the schema.
+    static int32_t tablet_column_index(const TabletSchema& tablet_schema,
+                                       const SlotDescriptor& slot);
+
     const std::vector<TabletColumnPtr>& columns() const { return _read_columns; }
 
     DataTypePtr data_type(size_t ordinal) const {

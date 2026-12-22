@@ -1182,12 +1182,14 @@ Status VariantColumnReader::new_iterator(ColumnIteratorUPtr* iterator,
                                          const StorageReadOptions* opt,
                                          ColumnReaderCache* column_reader_cache,
                                          PathToBinaryColumnCache* binary_column_cache_ptr,
-                                         std::shared_ptr<ColumnReader>* leaf_column_reader) {
+                                         DataTypePtr* storage_type) {
     ReadPlan plan;
     RETURN_IF_ERROR(_build_read_plan(&plan, *target_col, opt, column_reader_cache,
                                      binary_column_cache_ptr));
-    if (leaf_column_reader != nullptr) {
-        *leaf_column_reader = plan.kind == ReadKind::LEAF ? plan.leaf_column_reader : nullptr;
+    if (storage_type != nullptr) {
+        DORIS_CHECK(plan.type != nullptr)
+                << "variant read plan did not set a type for column " << target_col->name();
+        *storage_type = plan.type;
     }
     RETURN_IF_ERROR(_create_iterator_from_plan(iterator, plan, *target_col, opt,
                                                column_reader_cache, binary_column_cache_ptr));
@@ -1644,6 +1646,30 @@ TabletIndexes VariantColumnReader::find_subcolumn_tablet_indexes(const TabletCol
     }
     // Return shared_ptr directly to maintain object lifetime
     return sub_column_info.indexes;
+}
+
+DataTypePtr VariantColumnReader::subcolumn_index_type(const TabletColumn& target_column,
+                                                      const DataTypePtr& data_type) const {
+    if (data_type->get_primitive_type() != PrimitiveType::TYPE_VARIANT) {
+        return data_type;
+    }
+    TabletSchema::SubColumnInfo sub_column_info;
+    const auto relative_path = target_column.path_info_ptr()->copy_pop_front();
+    if (!variant_util::generate_sub_column_info(*_tablet_schema, target_column.parent_unique_id(),
+                                                relative_path.get_path(), &sub_column_info)) {
+        return data_type;
+    }
+    // When a predefined path also has shredded object children in the same segment, the data path
+    // reads VARIANT (HIERARCHICAL) while the physical index was built on the predefined typed leaf
+    // subcolumn. Object rows cast to NULL for arrays and non-string scalars, matching the leaf
+    // index; string/jsonb casts serialize objects to text, so keep row evaluation.
+    DataTypePtr leaf_type = sub_column_info.column.get_vec_type();
+    const PrimitiveType leaf_primitive = leaf_type->get_primitive_type();
+    if (is_string_type(leaf_primitive) || leaf_primitive == TYPE_JSONB ||
+        leaf_primitive == TYPE_VARIANT) {
+        return data_type;
+    }
+    return leaf_type;
 }
 
 void VariantColumnReader::get_subcolumns_types(

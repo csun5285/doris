@@ -37,6 +37,7 @@
 #include "core/data_type/data_type_variant_v2.h"
 #include "core/data_type/primitive_type.h"
 #include "core/data_type/primitive_type_thrift.h"
+#include "exec/common/variant_util.h"
 #include "runtime/descriptors.h"
 #include "storage/tablet/tablet_schema_thrift.h"
 
@@ -356,6 +357,27 @@ TabletColumn ReadSchema::tablet_column_from_slot(const SlotDescriptor& slot) {
         column.set_default_value(slot.col_default_value());
     }
     return column;
+}
+
+TabletColumn ReadSchema::variant_subcolumn_from_slot(const TabletColumn& root,
+                                                     const SlotDescriptor& slot) {
+    DCHECK_EQ(root.unique_id(), slot.col_unique_id());
+    PathInData path(root.name_lower_case(), slot.column_paths());
+    TabletColumn subcolumn = variant_util::get_column_by_type(
+            slot.type(), path.get_path(),
+            {.unique_id = -1, .parent_unique_id = root.unique_id(), .path_info = path});
+    *subcolumn.mutable_variant_params() = root.variant_params();
+    return subcolumn;
+}
+
+int32_t ReadSchema::tablet_column_index(const TabletSchema& tablet_schema,
+                                        const SlotDescriptor& slot) {
+    if (!slot.column_paths().empty()) {
+        const TabletColumn& root = tablet_schema.column_by_uid(slot.col_unique_id());
+        return tablet_schema.field_index(PathInData(root.name_lower_case(), slot.column_paths()));
+    }
+    return slot.col_unique_id() >= 0 ? tablet_schema.field_index(slot.col_unique_id())
+                                     : tablet_schema.field_index(slot.col_name());
 }
 
 } // namespace doris

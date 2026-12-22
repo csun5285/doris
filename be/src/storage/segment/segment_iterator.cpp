@@ -56,12 +56,12 @@
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_relation.h"
 #include "core/data_type/define_primitive_type.h"
 #include "core/field.h"
 #include "core/string_ref.h"
 #include "core/typeid_cast.h"
 #include "core/types.h"
-#include "exec/common/variant_util.h"
 #include "exprs/expr_zonemap_filter.h"
 #include "exprs/function/array/function_array_index.h"
 #include "exprs/vexpr.h"
@@ -478,18 +478,21 @@ Status SegmentIterator::_init_impl(const StorageReadOptions& opts) {
         _output_column_uids = *(opts.output_columns);
     }
 
+    _storage_types.resize(_schema->num_read_columns());
     _storage_name_and_type.resize(_schema->num_read_columns());
     // The field names built below must match the ones this segment's index files were written
     // with, so take the format from the schema IndexFileReader was opened with.
     auto storage_format = _segment->_tablet_schema->get_inverted_index_storage_format();
     for (size_t i = 0; i < _schema->num_read_columns(); ++i) {
         const TabletColumn* col = _schema->column(i);
-        // This must be what the segment actually stores, not what the ReadSchema asks for.
-        // _lazy_init() compares against it to tell whether the column is read through
-        // CastColumnIterator, which produces a canonical column that cannot be allocated as a
-        // dictionary-encoded predicate column.
-        DataTypePtr storage_type = _segment->get_data_type_of(*col, _schema->data_type(i), _opts);
-        DORIS_CHECK(storage_type != nullptr);
+        if (num_rows() == 0) {
+            // Nothing is read from an empty segment, not even its column metadata.
+            _storage_types[i] = _schema->data_type(i);
+        } else {
+            _storage_types[i] =
+                    DORIS_TRY(_segment->get_data_type_of(*col, _schema->data_type(i), _opts));
+        }
+        DORIS_CHECK(_storage_types[i] != nullptr);
         // Currently, when writing a lucene index, the field of the document is column_name, and the column name is
         // bound to the index field. Since version 1.2, the data file storage has been changed from column_name to
         // column_unique_id, allowing the column name to be changed. Due to current limitations, previous inverted
@@ -509,14 +512,13 @@ Status SegmentIterator::_init_impl(const StorageReadOptions& opts) {
                 field_name = std::to_string(col->unique_id());
             }
         }
-        _storage_name_and_type[i] = std::make_pair(field_name, storage_type);
+        _storage_name_and_type[i] = std::make_pair(field_name, _storage_types[i]);
         if (int32_t uid = col->is_extracted_column() ? col->parent_unique_id() : col->unique_id();
             !_variant_sparse_column_cache.contains(uid)) {
             DCHECK(uid >= 0);
             _variant_sparse_column_cache.emplace(uid, std::make_unique<PathToBinaryColumnCache>());
         }
     }
-    _index_storage_name_and_type = _storage_name_and_type;
 
     RETURN_IF_ERROR(init_iterators());
 
@@ -648,11 +650,13 @@ Status SegmentIterator::_lazy_init(Block* block) {
         if (_column_states[i].has_predicate()) {
             RETURN_IF_CATCH_EXCEPTION(
                     // The iterator always materializes the ReadSchema type. It just cannot always
-                    // materialize it dictionary encoded: reading through CastColumnIterator
-                    // produces a canonical column, and ColumnDictionary rejects insert_range_from.
+                    // materialize it dictionary encoded: when the stored values are cast,
+                    // CastColumnIterator produces a canonical column, and ColumnDictionary rejects
+                    // insert_range_from.
                     _current_columns[i] = ReadSchema::get_predicate_column_ptr(
                             _schema->data_type(i), _opts.io_ctx.reader_type,
-                            _schema->data_type(i)->equals(*_storage_name_and_type[i].second)));
+                            classify_type_relation(_storage_types[i], _schema->data_type(i)) <=
+                                    TypeRelation::kNullableWidened));
             _current_columns[i]->set_rowset_segment_id({_segment->rowset_id(), _segment->id()});
             _current_columns[i]->reserve(nrows_reserve_limit);
         }
@@ -1386,7 +1390,7 @@ Status SegmentIterator::_get_row_ranges_from_conditions(RowRanges* condition_row
             RowRanges dict_row_ranges = RowRanges::create_single(num_rows());
             for (auto cid : cids) {
                 if (!_segment->can_apply_predicate_safely(cid, *_schema, _opts,
-                                                          _storage_name_and_type[cid].second)) {
+                                                          _storage_types[cid])) {
                     continue;
                 }
                 DCHECK(_opts.col_id_to_predicates.count(cid) > 0);
@@ -1416,8 +1420,7 @@ Status SegmentIterator::_get_row_ranges_from_conditions(RowRanges* condition_row
         RowRanges bf_row_ranges = RowRanges::create_single(num_rows());
         for (auto& cid : cids) {
             DCHECK(_opts.col_id_to_predicates.count(cid) > 0);
-            if (!_segment->can_apply_predicate_safely(cid, *_schema, _opts,
-                                                      _storage_name_and_type[cid].second)) {
+            if (!_segment->can_apply_predicate_safely(cid, *_schema, _opts, _storage_types[cid])) {
                 continue;
             }
             // get row ranges by bf index of this column,
@@ -1834,7 +1837,7 @@ bool SegmentIterator::_column_emits_defaults_for_count(ColumnId cid) {
     if (column_desc == nullptr) {
         return false;
     }
-    const auto& file_column_type = _storage_name_and_type[cid].second;
+    const auto& file_column_type = _storage_types[cid];
     const auto& expected_type = _schema->data_type(cid);
     if (file_column_type == nullptr || expected_type == nullptr ||
         !file_column_type->equals(*expected_type)) {
@@ -1967,7 +1970,7 @@ Status SegmentIterator::_apply_inverted_index_on_column_predicate(
         bool need_remaining_after_evaluate = _column_has_fulltext_index(pred->column_id()) &&
                                              PredicateTypeTraits::is_equal_or_list(pred->type());
         Status res =
-                pred->evaluate(_index_name_and_type(pred->column_id()),
+                pred->evaluate(_storage_name_and_type[pred->column_id()],
                                _index_iterators[pred->column_id()].get(), num_rows(), &_row_bitmap);
         if (!res.ok()) {
             if (_downgrade_without_index(res, need_remaining_after_evaluate)) {
@@ -2077,8 +2080,9 @@ Status SegmentIterator::_apply_inverted_index() {
     std::vector<std::shared_ptr<ColumnPredicate>> remaining_predicates;
 
     for (auto pred : _col_predicates) {
-        if (!_segment->can_apply_predicate_safely(pred->column_id(), *_schema, _opts,
-                                                  _index_name_and_type(pred->column_id()).second)) {
+        if (!_segment->can_apply_predicate_safely(
+                    pred->column_id(), *_schema, _opts,
+                    _storage_name_and_type[pred->column_id()].second)) {
             // The predicate's requested type cannot be interpreted directly by this physical index
             // encoding. Keep it for row-level evaluation on the materialized requested-type column.
             remaining_predicates.emplace_back(pred);
@@ -2252,18 +2256,8 @@ Status SegmentIterator::_init_index_iterators() {
                     continue;
                 }
                 auto* variant_reader = assert_cast<VariantColumnReader*>(column_reader.get());
-                DataTypePtr data_type = _storage_name_and_type[cid].second;
-                if (data_type != nullptr &&
-                    data_type->get_primitive_type() == PrimitiveType::TYPE_VARIANT) {
-                    DataTypePtr inferred_type;
-                    Status st = variant_reader->infer_data_type_for_path(
-                            &inferred_type, column, _opts, _segment->_column_reader_cache.get());
-                    if (st.ok() && inferred_type != nullptr) {
-                        data_type = inferred_type;
-                    }
-                }
                 inverted_indexs_holder = variant_reader->find_subcolumn_tablet_indexes(
-                        column, data_type, _opts.stats);
+                        column, _storage_types[cid], _opts.stats);
                 // Extract raw pointers from shared_ptr for iteration
                 for (const auto& index_ptr : inverted_indexs_holder) {
                     inverted_indexs.push_back(index_ptr.get());
@@ -2308,29 +2302,10 @@ Status SegmentIterator::_init_index_iterators() {
             }
             if (_index_iterators[cid] != nullptr) {
                 _index_iterators[cid]->set_context(_index_query_context);
-                if (column.is_extracted_column() &&
-                    _index_storage_name_and_type[cid].second != nullptr &&
-                    remove_nullable(_index_storage_name_and_type[cid].second)
-                                    ->get_primitive_type() == PrimitiveType::TYPE_VARIANT) {
-                    TabletSchema::SubColumnInfo sub_column_info;
-                    const std::string relative_path =
-                            column.path_info_ptr()->copy_pop_front().get_path();
-                    if (variant_util::generate_sub_column_info(*_segment->_tablet_schema,
-                                                               column.parent_unique_id(),
-                                                               relative_path, &sub_column_info)) {
-                        DataTypePtr leaf_index_type = sub_column_info.column.get_vec_type();
-                        const PrimitiveType leaf_primitive =
-                                remove_nullable(leaf_index_type)->get_primitive_type();
-                        // When a predefined path also has shredded object children in the same
-                        // segment, the data path reads VARIANT (HIERARCHICAL) while the physical
-                        // index was built on the predefined typed leaf subcolumn. Object rows cast
-                        // to NULL for arrays and non-string scalars, matching the leaf index;
-                        // string/jsonb casts serialize objects to text, so keep row evaluation.
-                        if (!is_string_type(leaf_primitive) && leaf_primitive != TYPE_JSONB &&
-                            leaf_primitive != TYPE_VARIANT) {
-                            _index_storage_name_and_type[cid].second = std::move(leaf_index_type);
-                        }
-                    }
+                if (column.is_extracted_column()) {
+                    _storage_name_and_type[cid].second =
+                            assert_cast<const VariantColumnReader*>(column_reader.get())
+                                    ->subcolumn_index_type(column, _storage_types[cid]);
                 }
             }
         }
@@ -2339,7 +2314,7 @@ Status SegmentIterator::_init_index_iterators() {
     // Ann index iterators
     for (ColumnId cid = 0; cid < _schema->num_read_columns(); ++cid) {
         if (!_segment->can_apply_predicate_safely(cid, *_schema, _opts,
-                                                  _index_name_and_type(cid).second)) {
+                                                  _storage_name_and_type[cid].second)) {
             continue;
         }
         if (_index_iterators[cid] == nullptr) {
@@ -3675,12 +3650,9 @@ Status SegmentIterator::_construct_compound_expr_context() {
             .io_ctx = _opts.io_ctx,
             .file_read_ahead = _opts.file_read_ahead,
     };
-    const auto& index_storage_types = _index_storage_name_and_type.empty()
-                                              ? _storage_name_and_type
-                                              : _index_storage_name_and_type;
     auto inverted_index_context = std::make_shared<IndexExecContext>(
-            _index_iterators, index_storage_types, _common_expr_index_exec_status, _score_runtime,
-            _segment.get(), iter_opts, _schema);
+            _index_iterators, _storage_name_and_type, _common_expr_index_exec_status,
+            _score_runtime, _segment.get(), iter_opts, _schema);
     inverted_index_context->set_index_query_context(_index_query_context);
     for (const auto& expr_ctx : _opts.common_expr_ctxs_push_down) {
         VExprContextSPtr context;

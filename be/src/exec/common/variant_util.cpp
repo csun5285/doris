@@ -75,13 +75,11 @@
 #include "core/typeid_cast.h"
 #include "core/types.h"
 #include "exec/common/field_visitors.h"
+#include "exec/common/prepared_cast.h"
 #include "exec/common/sip_hash.h"
 #include "exprs/function/function.h"
-#include "exprs/function/simple_function_factory.h"
-#include "exprs/function_context.h"
 #include "exprs/json_functions.h"
 #include "runtime/exec_env.h"
-#include "runtime/runtime_state.h"
 #include "storage/iterators.h"
 #include "storage/olap_common.h"
 #include "storage/rowset/beta_rowset.h"
@@ -254,37 +252,15 @@ DataTypePtr get_base_type_of_array(const DataTypePtr& type) {
 }
 
 Status cast_column(const ColumnWithTypeAndName& arg, const DataTypePtr& type, ColumnPtr* result) {
-    ColumnsWithTypeAndName arguments {arg, {nullptr, type, type->get_name()}};
-
-    auto function = SimpleFunctionFactory::instance().get_function("CAST", arguments, type);
-    if (!function) {
-        return Status::InternalError("Not found cast function {} to {}", arg.type->get_name(),
-                                     type->get_name());
-    }
-    Block tmp_block {arguments};
-    uint32_t result_column = cast_set<uint32_t>(tmp_block.columns());
-    RuntimeState state;
-    auto ctx = FunctionContext::create_context(&state, {}, {});
-
     if (arg.type->get_primitive_type() == INVALID_TYPE) {
         // cast from nothing to any type should result in nulls
         *result = type->create_column_const_with_default_value(arg.column->size())
                           ->convert_to_full_column_if_const();
         return Status::OK();
     }
-
-    // We convert column string to jsonb type just add a string jsonb field to dst column instead of parse
-    // each line in original string column.
-    ctx->set_string_as_jsonb_string(true);
-    ctx->set_jsonb_string_as_string(true);
-    tmp_block.insert({nullptr, type, arg.name});
-    // TODO(lihangyu): we should handle this error in strict mode
-    Status cast_status =
-            function->execute(ctx.get(), tmp_block, {0}, result_column, arg.column->size());
-    if (!cast_status.ok()) {
-        return cast_status;
-    }
-    *result = tmp_block.get_by_position(result_column).column->convert_to_full_column_if_const();
+    PreparedCast cast(arg.type, type);
+    RETURN_IF_ERROR(cast.open());
+    RETURN_IF_ERROR(cast.execute(arg.column, result));
     VLOG_DEBUG << fmt::format("{} before convert {}, after convert {}", arg.name,
                               arg.column->get_name(), (*result)->get_name());
     return Status::OK();

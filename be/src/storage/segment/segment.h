@@ -231,21 +231,19 @@ public:
         _cache_charge_callback = std::move(callback);
     }
 
-    // Get the type produced by this Segment's inner column iterator, before CastColumnIterator
-    // materializes the ReadSchema-requested type. Variant path planning depends on read_options.
-    // Virtual/default/read-time constant columns have no physical decoder and use `read_type`.
-    std::shared_ptr<const IDataType> get_data_type_of(const TabletColumn& read_column,
-                                                      const DataTypePtr& read_type,
-                                                      const StorageReadOptions& read_options);
-    std::shared_ptr<const IDataType> get_data_type_of(const TabletColumn& column,
-                                                      const StorageReadOptions& read_options);
+    // Get the type of the values this segment stores for `read_column`, which a query reads as
+    // `read_type`. Variant path planning depends on read_options. A virtual, default or read-time
+    // constant column has no physical decoder and reports `read_type`.
+    Result<DataTypePtr> get_data_type_of(const TabletColumn& read_column,
+                                         const DataTypePtr& read_type,
+                                         const StorageReadOptions& read_options);
 
-    // Whether an on-disk index/encoding can serve a predicate directly. A physical encoding cannot
-    // bypass CastColumnIterator unless it is compatible with the type requested by ReadSchema.
+    // Whether an on-disk index/encoding of `storage_column_type` values can serve a predicate on
+    // the type requested by ReadSchema directly.
     // `ordinal` is a read-schema ordinal (the coordinate ColumnPredicate::column_id() carries).
     bool can_apply_predicate_safely(int ordinal, const ReadSchema& schema,
                                     const StorageReadOptions& read_options,
-                                    DataTypePtr storage_column_type = nullptr);
+                                    const DataTypePtr& storage_column_type);
 
     const TabletSchemaSPtr& tablet_schema() const { return _tablet_schema; }
 
