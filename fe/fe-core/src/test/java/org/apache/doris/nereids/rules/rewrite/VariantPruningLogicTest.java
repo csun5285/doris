@@ -29,7 +29,9 @@ import org.apache.doris.catalog.Type;
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.rules.RuleType;
+import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalPlan;
+import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.planner.OlapScanNode;
 import org.apache.doris.planner.PlanFragment;
 import org.apache.doris.thrift.TExprNodeType;
@@ -42,6 +44,7 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.TreeSet;
+import java.util.stream.Collectors;
 
 public class VariantPruningLogicTest extends TestWithFeService {
     @Override
@@ -371,6 +374,27 @@ public class VariantPruningLogicTest extends TestWithFeService {
         String aliasSql = "select x['a'] from (select v as x from variant_tbl "
                 + "where cast(v['a'] as int) > 0 limit 10) t";
         assertAllSubColumnSlotsHaveType(aliasSql, Type.VARIANT, "a");
+    }
+
+    // Outside of a query, such as in CREATE MATERIALIZED VIEW or INTO OUTFILE, the sink names an expression without
+    // an alias, and that becomes a column name.
+    @Test
+    public void testVariantSubPathKeepsInferredOutputNames() {
+        boolean isQuery = connectContext.getState().isQuery();
+        try {
+            connectContext.getState().setIsQuery(false);
+            Assertions.assertEquals(ImmutableList.of("id", "__element_at_1"),
+                    rewrittenOutputNames("select t.id, t.v['a'] from variant_tbl t"));
+            Assertions.assertEquals(ImmutableList.of("id", "__cast_1"),
+                    rewrittenOutputNames("select t.id, cast(t.v['a'] as int) from variant_tbl t"));
+        } finally {
+            connectContext.getState().setIsQuery(isQuery);
+        }
+    }
+
+    private List<String> rewrittenOutputNames(String sql) {
+        return PlanChecker.from(connectContext).analyze(sql).rewrite().getPlan().getOutput().stream()
+                .map(Slot::getName).collect(Collectors.toList());
     }
 
     private Pair<PhysicalPlan, List<SlotDescriptor>> collectVariantSlots(String sql) throws Exception {

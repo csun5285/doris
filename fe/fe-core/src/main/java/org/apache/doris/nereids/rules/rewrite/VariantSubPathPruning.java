@@ -544,10 +544,7 @@ public class VariantSubPathPruning implements CustomRewriter {
             // e.g. the projection above an order by / join) to the child's actual output slots, which
             // carry the propagated narrowed type. SlotReference equality is exprId-only, so a
             // stale VARIANT-typed reference matches the child's narrowed output slot and is substituted.
-            Map<Expression, Expression> childOutput = Maps.newHashMap();
-            for (Slot slot : project.child().getOutput()) {
-                childOutput.put(slot, slot);
-            }
+            Map<Slot, Slot> childOutput = outputSlots(project.child());
             ImmutableList.Builder<NamedExpression> newProjections
                     = ImmutableList.builderWithExpectedSize(project.getProjects().size());
             for (NamedExpression projection : project.getProjects()) {
@@ -555,13 +552,13 @@ public class VariantSubPathPruning implements CustomRewriter {
                 if (projection instanceof SlotReference) {
                     // A bare slot projection of a narrowed sub-path still carries the analyze-time
                     // VARIANT type; re-type the reference to the narrowed type.
-                    newProjections.add((NamedExpression) ExpressionUtils.replace(projection, childOutput));
+                    newProjections.add((NamedExpression) useNarrowedTypes(projection, childOutput));
                 } else {
                     Expression child = ((Alias) projection).child();
                     NamedExpression newProjection;
                     if (child instanceof SlotReference) {
                         newProjection = (NamedExpression) projection.withChildren(
-                                ExpressionUtils.replace(child, childOutput));
+                                useNarrowedTypes(child, childOutput));
                     } else if (child instanceof ElementAt) {
                         if (context.elementAtToSlotMap.containsKey(child)) {
                             newProjection = (NamedExpression) projection
@@ -609,14 +606,30 @@ public class VariantSubPathPruning implements CustomRewriter {
             // narrowed to a concrete type; those references still carry the VARIANT type. Re-bind them to
             // the child's actual output slots (exprId-equal, correctly typed) so the output column type
             // matches the narrowed data.
-            Map<Expression, Expression> childOutput = Maps.newHashMap();
-            for (Slot slot : sink.child().getOutput()) {
-                childOutput.put(slot, slot);
-            }
+            Map<Slot, Slot> childOutput = outputSlots(sink.child());
             List<NamedExpression> newOutputExprs = sink.getOutputExprs().stream()
-                    .map(e -> (NamedExpression) ExpressionUtils.replace(e, childOutput))
+                    .map(e -> (NamedExpression) useNarrowedTypes(e, childOutput))
                     .collect(ImmutableList.toImmutableList());
             return sink.withOutputExprs(newOutputExprs);
+        }
+
+        private static Map<Slot, Slot> outputSlots(Plan plan) {
+            Map<Slot, Slot> outputSlots = Maps.newHashMap();
+            for (Slot slot : plan.getOutput()) {
+                outputSlots.put(slot, slot);
+            }
+            return outputSlots;
+        }
+
+        // Re-type the slots of an expression that the child now produces with a narrowed type. A slot keeps its own
+        // name, which can differ from the one in the child: a result sink names v['a'] __element_at_1, and that
+        // becomes the column name of a materialized view.
+        private static Expression useNarrowedTypes(Expression expression, Map<Slot, Slot> childOutput) {
+            return expression.rewriteDownShortCircuit(e -> {
+                Slot produced = e instanceof Slot ? childOutput.get(e) : null;
+                return produced == null || produced.getDataType().equals(e.getDataType())
+                        ? e : produced.withName(((Slot) e).getName());
+            });
         }
 
         @Override
